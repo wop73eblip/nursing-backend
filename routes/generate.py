@@ -1085,7 +1085,6 @@ def generate_schedule(
             model.add(diff == va * rb - vb * ra)
             model.add(dev >= diff - tol)
             model.add(dev >= -diff - tol)
-            model.add(dev >= 0)
             penalties.append(dev * DIST_PENALTY)
             # 單月硬上限（±cap_days 天,換算差值尺度）;鎖定既成事實已超過時讓路
             hard_cap = _cap_days * (ra + rb)
@@ -1148,7 +1147,6 @@ def generate_schedule(
                     model.add(_c1_diff == _b_map[_si] - _target)
                     model.add(_c1_slack >= _c1_diff - _dual_cap)
                     model.add(_c1_slack >= -_c1_diff - _dual_cap)
-                    model.add(_c1_slack >= 0)
                     penalties.append(_c1_slack * _h14_pen_c1)
             _pc = [0, 0, 0]   # 仍跳過 pair-based H14 避免疊加(C1 已補償)
         elif _cross_attr:
