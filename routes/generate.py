@@ -1080,18 +1080,18 @@ def generate_schedule(
               solver 盡量 |prev_diff + diff| ≤ _dual_cap*(ra+rb),超出以 slack 罰 H14_SOFT_PENALTY,
               避免上月極端 → 本月完全無法補償 → INFEASIBLE 的情況"""
             tol  = ra + rb - 1
-            diff = model.new_int_var(-(n * max(ra, rb)), n * max(ra, rb), f"pdiff_{label}")
+            # 優化 #8:diff 原為別名 int_var,改用線性表達式(省 1 個 int_var + 1 條等式)
+            diff_expr = va * rb - vb * ra
             dev  = model.new_int_var(0, n * max(ra, rb), f"pdev_{label}")
-            model.add(diff == va * rb - vb * ra)
-            model.add(dev >= diff - tol)
-            model.add(dev >= -diff - tol)
+            model.add(dev >= diff_expr - tol)
+            model.add(dev >= -diff_expr - tol)
             penalties.append(dev * DIST_PENALTY)
             # 單月硬上限（±cap_days 天,換算差值尺度）;鎖定既成事實已超過時讓路
             hard_cap = _cap_days * (ra + rb)
             locked_diff = abs(locked_a * rb - locked_b * ra)
             hard_cap = max(hard_cap, locked_diff)
-            model.add(diff <= hard_cap)
-            model.add(diff >= -hard_cap)
+            model.add(diff_expr <= hard_cap)
+            model.add(diff_expr >= -hard_cap)
             # H14 雙月「軟」約束:超出時以 slack 罰,不 INFEASIBLE(方案 A:硬撐不住就盡力補)
             if _dual_cap > 0 and (prev_a > 0 or prev_b > 0):
                 prev_diff = prev_a * rb - prev_b * ra   # 常數
@@ -1101,8 +1101,8 @@ def generate_schedule(
                 _dual_under = model.new_int_var(0, _big, f"dunder_{label}")
                 # diff + prev_diff <=  dual_hard + over
                 # diff + prev_diff >= -dual_hard - under
-                model.add(diff <=  dual_hard - prev_diff + _dual_over)
-                model.add(diff >= -dual_hard - prev_diff - _dual_under)
+                model.add(diff_expr <=  dual_hard - prev_diff + _dual_over)
+                model.add(diff_expr >= -dual_hard - prev_diff - _dual_under)
                 _h14_pen = pen("H14_SOFT_PENALTY", 1500)
                 if _h14_pen > 0:
                     penalties.append((_dual_over + _dual_under) * _h14_pen)
@@ -1143,10 +1143,10 @@ def generate_schedule(
                     _target = max(0, min(_this_work_total, _target))
                     print(f"[H14-C1]   {_s}: 上月應{_prev_should:.1f}/實{_pc_raw[_si]} 欠{_prev_deficit:+.1f} → 本月目標{_target} (dual_cap={_dual_cap})")
                     _c1_slack = model.new_int_var(0, n, f"c1_slack_{m}_{_s}")
-                    _c1_diff = model.new_int_var(-n, n, f"c1_diff_{m}_{_s}")
-                    model.add(_c1_diff == _b_map[_si] - _target)
-                    model.add(_c1_slack >= _c1_diff - _dual_cap)
-                    model.add(_c1_slack >= -_c1_diff - _dual_cap)
+                    # 優化 #9:_c1_diff 原為別名 int_var,改用線性表達式(_target 是常數)
+                    _c1_diff_expr = _b_map[_si] - _target
+                    model.add(_c1_slack >= _c1_diff_expr - _dual_cap)
+                    model.add(_c1_slack >= -_c1_diff_expr - _dual_cap)
                     penalties.append(_c1_slack * _h14_pen_c1)
             _pc = [0, 0, 0]   # 仍跳過 pair-based H14 避免疊加(C1 已補償)
         elif _cross_attr:
@@ -1295,41 +1295,45 @@ def generate_schedule(
         # S11:seg_start_vars 一律建(硬上限需要),軟罰只在 _seg_pen>0 時 append
         _seg_pen = int(pen("SEGMENT_PENALTY", 5000) * SWITCH_MULT)
         _all_seg_starts_this_m: list = []
-        for _s in (0, 1, 2):
-            # chain[t] = b[t][s] OR (chain[t-1] AND b[t][3])
-            chain = []
-            for t in range(n):
-                ch = model.new_bool_var(f"chain_{m}_{_s}_{t}")
-                if t == 0:
-                    model.add(ch == b[m][0][_s])
-                else:
-                    cont = model.new_bool_var(f"cont_{m}_{_s}_{t}")
-                    model.add(cont <= chain[t-1])
-                    model.add(cont <= b[m][t][3])
-                    model.add(cont >= chain[t-1] + b[m][t][3] - 1)
-                    model.add(ch >= b[m][t][_s])
-                    model.add(ch >= cont)
-                    model.add(ch <= b[m][t][_s] + cont)
-                chain.append(ch)
+        # 優化 #10:固定班只上一種班,段數固定為 1,整段 chain/seg_start 建模無意義
+        # 改在 for 迴圈外跳過(原本只在 line 1338 硬上限檢查時跳,bool 已白建)
+        # 每個固定班護理師省 ~246 個 bool + 數百條線性約束(n=28)
+        if fixed_si is None:
+            for _s in (0, 1, 2):
+                # chain[t] = b[t][s] OR (chain[t-1] AND b[t][3])
+                chain = []
+                for t in range(n):
+                    ch = model.new_bool_var(f"chain_{m}_{_s}_{t}")
+                    if t == 0:
+                        model.add(ch == b[m][0][_s])
+                    else:
+                        cont = model.new_bool_var(f"cont_{m}_{_s}_{t}")
+                        model.add(cont <= chain[t-1])
+                        model.add(cont <= b[m][t][3])
+                        model.add(cont >= chain[t-1] + b[m][t][3] - 1)
+                        model.add(ch >= b[m][t][_s])
+                        model.add(ch >= cont)
+                        model.add(ch <= b[m][t][_s] + cont)
+                    chain.append(ch)
 
-            # seg_start[t] = b[t][s]=1 AND (t=0 OR chain[t-1]=0)
-            seg_start_vars: list = []
-            seg_start_vars.append(b[m][0][_s])  # t=0
-            for t in range(1, n):
-                st = model.new_bool_var(f"segstart_{m}_{_s}_{t}")
-                model.add(st <= b[m][t][_s])
-                model.add(st <= 1 - chain[t-1])
-                model.add(st >= b[m][t][_s] - chain[t-1])
-                seg_start_vars.append(st)
+                # seg_start[t] = b[t][s]=1 AND (t=0 OR chain[t-1]=0)
+                seg_start_vars: list = []
+                seg_start_vars.append(b[m][0][_s])  # t=0
+                for t in range(1, n):
+                    st = model.new_bool_var(f"segstart_{m}_{_s}_{t}")
+                    model.add(st <= b[m][t][_s])
+                    model.add(st <= 1 - chain[t-1])
+                    model.add(st >= b[m][t][_s] - chain[t-1])
+                    seg_start_vars.append(st)
 
-            # 軟罰:段數超過 1 每多罰 SEGMENT_PENALTY(_seg_pen=0 時 skip)
-            if _seg_pen > 0:
-                _seg_over = model.new_int_var(0, n, f"seg_over_{m}_{_s}")
-                model.add(_seg_over >= sum(seg_start_vars) - 1)
-                penalties.append(_seg_over * _seg_pen)
+                # 軟罰:段數超過 1 每多罰 SEGMENT_PENALTY(_seg_pen=0 時 skip)
+                if _seg_pen > 0:
+                    _seg_over = model.new_int_var(0, n, f"seg_over_{m}_{_s}")
+                    model.add(_seg_over >= sum(seg_start_vars) - 1)
+                    penalties.append(_seg_over * _seg_pen)
 
-            # 累加本人所有班種的 seg_start(供 S11 硬上限用,一律收集)
-            _all_seg_starts_this_m.extend(seg_start_vars)
+                # 累加本人所有班種的 seg_start(供 S11 硬上限用,一律收集)
+                _all_seg_starts_this_m.extend(seg_start_vars)
 
         # ── S11 硬上限:每人整週期「所有班種段數加總」上限(2026-08-24 加,可調)
         # 進階調參可調 SEG_HARD_CAP_2(輪班2種)、SEG_HARD_CAP_3(輪班DEN);設 0 = 關閉此硬規則
