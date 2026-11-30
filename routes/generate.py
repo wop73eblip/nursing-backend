@@ -358,6 +358,8 @@ def generate_schedule(
     assume_reg: list[tuple[object, str]] = []  # (BoolVar, 人類可讀標籤)
     # 行政班格 (m, t)：這些格視同 D 套用 D 規則，但不佔臨床人力（S1/S11/S12 排除）
     admin_cells: set[tuple[int, int]] = set()
+    # 優化 #11:預填已鎖格的 (m, t) → si 查詢(0=D, 1=E, 2=N, 3=OFF),供 mentor_diff 常數化
+    locked_shift_idx: dict[int, dict[int, int]] = {}
     # 全職每週標準休超過 2 天的懲罰（一例一休真正意思：正常週剛好 2 天、不多給）
     WEEKLY_OFF_OVER_PENALTY = pen("WEEKLY_OFF_OVER_PENALTY", 500)
 
@@ -392,6 +394,7 @@ def generate_schedule(
             for _t in range(_eff, n):
                 model.add(b[m][_t][3] == 1)   # 鎖 OFF
                 terminated_days_m.add(_t)
+                locked_shift_idx.setdefault(m, {})[_t] = 3   # 優化 #11:供 mentor_diff 常數化
             # partial = 6 強制 1 OFF(例假不可省):在 partial 6 天內至少 1 OFF
             if _dep["partial_days"] == 6:
                 _partial_start = _dep["full_weeks"] * 7
@@ -431,18 +434,21 @@ def generate_schedule(
             if shift in LEAVE_ADJUST:
                 model.add(x[m][t] == 3)
                 leave_adjust_days_m.add(t)
+                locked_shift_idx.setdefault(m, {})[t] = 3
                 continue
 
             # 應休類（半等）：鎖定為 OFF，計入應休名額
             if shift in REST_CODES and shift != "OFF":
                 model.add(x[m][t] == 3)
                 locked_off_days_m.add(t)
+                locked_shift_idx.setdefault(m, {})[t] = 3
                 continue
 
             # OFF：鎖定
             if shift == "OFF":
                 model.add(x[m][t] == 3)
                 locked_off_days_m.add(t)
+                locked_shift_idx.setdefault(m, {})[t] = 3
                 continue
 
             # 工作班（D/E/N 等）：所有預填一律鎖定
@@ -450,6 +456,7 @@ def generate_schedule(
             if si is not None:
                 model.add(x[m][t] == si)
                 locked_si_counts_per_m.setdefault(m, [0, 0, 0])[si] += 1
+                locked_shift_idx.setdefault(m, {})[t] = si
                 # 檢查是否與輪班屬性衝突（輪班類與固定班都追蹤例外日）
                 fixed_si_check = FIXED_SHIFT_MAP.get(attr)
                 _pf_verb = "已確認" if confirmed else "預填"
@@ -942,12 +949,36 @@ def generate_schedule(
             print(f"  {nurses[_ti].get('name','?')} → {nurses[_mj].get('name','?')}")
     elif trainee_set:
         print(f"[MENTOR] 共 {len(trainee_set)} 位新人,但無有效導師對應（mentor_uid 可能空或指向行政人員/新人）")
+    # 優化 #11:鎖定格的 mentor_diff 常數化
+    # - 兩邊都鎖 → 直接查常數(同班 skip,不同班直接加常數罰)
+    # - 單邊鎖 → 用 (1 - b[other][t][locked_si]) 線性表達式,省掉 _mdiff bool + 2 條 reification
+    # - 都是變數 → 原邏輯(reification 必要)
+    _mentor_const_pen = 0   # 累積「兩邊都鎖且不同」的常數罰
     for _ti, _mj in mentor_of.items():
+        _ti_lk = locked_shift_idx.get(_ti, {})
+        _mj_lk = locked_shift_idx.get(_mj, {})
         for t in range(n):
+            _ti_v = _ti_lk.get(t)
+            _mj_v = _mj_lk.get(t)
+            if _ti_v is not None and _mj_v is not None:
+                # 兩邊都鎖:同班不罰,不同班累積常數
+                if _ti_v != _mj_v:
+                    _mentor_const_pen += MENTOR_FOLLOW_PENALTY
+                continue
+            if _ti_v is not None:
+                # _ti 鎖,_mj 為變數:相同時 b[_mj][t][_ti_v]=1 → 1-b=0(不罰),不同時 1-b=1(罰)
+                penalties.append((1 - b[_mj][t][_ti_v]) * MENTOR_FOLLOW_PENALTY)
+                continue
+            if _mj_v is not None:
+                penalties.append((1 - b[_ti][t][_mj_v]) * MENTOR_FOLLOW_PENALTY)
+                continue
+            # 兩邊都是變數:保留 reification(必要)
             _mdiff = model.new_bool_var(f"mentor_diff_{_ti}_{t}")
             model.add(x[_ti][t] != x[_mj][t]).only_enforce_if(_mdiff)
             model.add(x[_ti][t] == x[_mj][t]).only_enforce_if(_mdiff.negated())
             penalties.append(_mdiff * MENTOR_FOLLOW_PENALTY)
+    if _mentor_const_pen > 0:
+        penalties.append(_mentor_const_pen)
 
     # off_slack 懲罰(每人不同 penalty:半職 1000、全職 200,讓 solver 更努力給半職滿 OFF)
     for _, slack_var, _spen in off_slack_vars:
