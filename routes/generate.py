@@ -87,11 +87,11 @@ def generate_schedule(
     # 格式:[{nurse_uid, start_date, end_date, allowed_shifts:["D"]}]
     # 作用:對 (m, t) 的 WORK si 加硬約束,OFF 不受限
     _shift_restrictions_list = rules.get("shift_restrictions", []) or []
-    # 王不見王(禁止配對):兩位護理師不能同一天同一班(或同一天)
-    # 格式:[{a_uid, b_uid, mode:"same_shift"|"same_day", start_date?, end_date?}]
-    #   same_shift:同一天同一班禁止(預設,較寬鬆;不同班可以)
-    #   same_day: 同一天上班就禁止(嚴格;一個白一個大夜都不行)
+    # 王不見王(禁止配對):兩位護理師不能同一天同一班
+    # 格式:[{a_uid, b_uid, start_date?, end_date?}]
+    #   固定行為:這兩人不可以排到同一班種(D/E/N),不同班可以
     #   start_date/end_date 可省略 → 整個週期生效
+    # 優化 #15:移除 same_day 模式(前端 UI 已只用 same_shift),簡化邏輯
     _forbidden_pairs_list = rules.get("forbidden_pairs", []) or []
     # 多餘 OFF 優先分配(當月限定):本期想多放假的護理師 UID 清單
     # 格式:["uid1", "uid2", ...]
@@ -789,9 +789,16 @@ def generate_schedule(
                 continue
             _ma = _uid_to_m_fp[_a_uid]
             _mb = _uid_to_m_fp[_b_uid]
-            _mode = (_p.get("mode") or "same_shift").strip()
             _ps = _p.get("start_date") or cycle_dates[0]
             _pe = _p.get("end_date") or cycle_dates[-1]
+            # 優化 #15:固定 same_shift + 兩人共同可排班種過濾(省掉不可能的班種約束)
+            _a_attr = nurses[_ma].get("attr") or "輪班DEN"
+            _b_attr = nurses[_mb].get("attr") or "輪班DEN"
+            _a_allowed = set(SHIFT_ALLOWED.get(_a_attr, ["D","E","N"]))
+            _b_allowed = set(SHIFT_ALLOWED.get(_b_attr, ["D","E","N"]))
+            _common_shifts = _a_allowed & _b_allowed   # 兩人共同可排班種
+            _si_letter_map = {"D":0, "E":1, "N":2}
+            _common_si = [_si_letter_map[_s] for _s in _common_shifts if _s in _si_letter_map]
             for _t, _d in enumerate(cycle_dates):
                 if not (_ps <= _d <= _pe):
                     continue
@@ -800,16 +807,14 @@ def generate_schedule(
                 _b_locked = (_b_uid, _d) in existing and existing[(_b_uid, _d)].get("shift")
                 if _a_locked and _b_locked:
                     continue  # 兩邊都鎖了,無從約束
-                if _mode == "same_day":
-                    model.add(b[_ma][_t][3] + b[_mb][_t][3] >= 1)
-                else:  # same_shift(預設)
-                    for _si in (0, 1, 2):
-                        model.add(b[_ma][_t][_si] + b[_mb][_t][_si] <= 1)
+                # 只對共同可排班種建約束(不共同的班種他們本來就不可能同班)
+                for _si in _common_si:
+                    model.add(b[_ma][_t][_si] + b[_mb][_t][_si] <= 1)
             _fp_applied += 1
             _a_name = nurses[_ma].get("name") or _a_uid
             _b_name = nurses[_mb].get("name") or _b_uid
             _extra_rules_diag.append(f"⚔ 王不見王已套用:{_a_name} X {_b_name}")
-            print(f"  [APPLY_PAIR] {_a_uid}(m={_ma}) ⚔ {_b_uid}(m={_mb}) mode={_mode} {_ps}~{_pe}", flush=True)
+            print(f"  [APPLY_PAIR] {_a_uid}(m={_ma}) ⚔ {_b_uid}(m={_mb}) 共同班種={sorted(_common_shifts)} {_ps}~{_pe}", flush=True)
         print(f"[FORBIDDEN_PAIRS] 套用 {_fp_applied}/{len(_forbidden_pairs_list)} 條", flush=True)
         if _forbidden_pairs_list and _fp_applied == 0:
             _extra_rules_diag.append(f"⚠ 王不見王讀到 {len(_forbidden_pairs_list)} 條但 0 條套用成功(檢查 nurse_uid 是否正確)")
@@ -1242,11 +1247,17 @@ def generate_schedule(
             _iso_vars_m.append(iso)
         # 每人孤立日硬上限(H17):全職 default 1,半職 default 2(密度稀,給多 1 個 buffer)
         # -1 = 不限制;0 = 完全禁止(≤0);N>0 = 上限 N
-        _iso_per_cap = pen("ISO_MAX_PER_NURSE_HT", 1) if is_ht else pen("ISO_MAX_PER_NURSE", 2)
-        if _iso_per_cap >= 0 and _iso_vars_m:
+        # 優化 #14:離職者強制禁止孤立日(樣本數少,孤立日對短週期衝擊比例過大)
+        _is_dep_here = uid in dep_info
+        if _is_dep_here:
+            _iso_per_cap = 0
+        else:
+            _iso_per_cap = pen("ISO_MAX_PER_NURSE_HT", 1) if is_ht else pen("ISO_MAX_PER_NURSE", 2)
+        # 優化 #16:當孤立日可能出現數 ≤ 上限,約束恆成立 → 跳過避免污染 unsat core
+        if _iso_per_cap >= 0 and _iso_vars_m and len(_iso_vars_m) > _iso_per_cap:
             _a_iso_m = model.new_bool_var(f"a_iso_per_{m}")
             model.add(sum(_iso_vars_m) <= _iso_per_cap).only_enforce_if(_a_iso_m)
-            _tag = "半職" if is_ht else "全職"
+            _tag = "離職者" if _is_dep_here else ("半職" if is_ht else "全職")
             _lbl = "禁止" if _iso_per_cap == 0 else f"≤ {_iso_per_cap}"
             assume_reg.append((_a_iso_m, f"{_tag}孤立日 {_lbl} — {nurse_name}"))
 
