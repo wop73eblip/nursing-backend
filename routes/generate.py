@@ -587,16 +587,18 @@ def generate_schedule(
                     free_in_week.append(t)
             if free_in_week:
                 week_rest_sum = sum(b[m][t][3] for t in rest_eligible)
-                # S2 每週至少 1 天休（硬規則）
-                _a_s2 = model.new_bool_var(f"a_s2_{m}_{wi}")
-                model.add(week_rest_sum >= 1).only_enforce_if(_a_s2)
-                assume_reg.append((_a_s2, f"每週至少1天休 — {nurse_name} 第{wi+1}週"))
-                # S3 一例一休：每週至少 2 天休（硬規則）。湊不出時生成失敗（INFEASIBLE），
-                # 由下方失敗診斷提示；不勾此規則則完全不強制。
+                # 優化 #3:S2 與 S3 互斥(S3 ≥2 完全蘊涵 S2 ≥1,開 S3 就不建 S2)
+                # 省掉 N 個 bool + N 條 reification + N 個 assume_reg 項(20人×4週=80項)
                 if one_in_seven:
+                    # S3 一例一休:每週至少 2 天休(硬規則)。湊不出時 INFEASIBLE
                     _a_s3 = model.new_bool_var(f"a_s3_{m}_{wi}")
                     model.add(week_rest_sum >= 2).only_enforce_if(_a_s3)
                     assume_reg.append((_a_s3, f"一例一休(每週≥2天休) — {nurse_name} 第{wi+1}週"))
+                else:
+                    # S2 每週至少 1 天休(僅當 S3 關閉時獨立生效)
+                    _a_s2 = model.new_bool_var(f"a_s2_{m}_{wi}")
+                    model.add(week_rest_sum >= 1).only_enforce_if(_a_s2)
+                    assume_reg.append((_a_s2, f"每週至少1天休 — {nurse_name} 第{wi+1}週"))
                 # 每週標準休上限 2（軟規則，僅全職）：一例一休真正意思是「正常週剛好 2 天、不多給」。
                 # 超過 2 的標準 OFF 會被罰 → 每週收斂為剛好 2。多出的休假只應來自特殊假
                 # （V/病/喪等 LEAVE_ADJUST 已排除在 week_rest_sum 外），或國定假日（計入應休總額、
