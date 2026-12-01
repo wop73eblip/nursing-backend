@@ -734,7 +734,8 @@ def generate_schedule(
             if _long_off_vars:
                 _has_long_off = model.new_bool_var(f"has_long_off_{m}")
                 model.add(sum(_long_off_vars) >= 1).only_enforce_if(_has_long_off)
-                model.add(sum(_long_off_vars) == 0).only_enforce_if(_has_long_off.negated())
+                # 優化 #21:penalty 為 (1 - bool) * pen,solver 天生想把 bool 設 1 省罰
+                # 反向 reification(bool=0 強制 sum=0)冗餘(solver 從不想作弊設 0)→ 刪
                 # 沒排出任何連續 target 天 OFF → 扣 _no_long_off_pen
                 penalties.append((1 - _has_long_off) * _no_long_off_pen)
 
@@ -1001,10 +1002,9 @@ def generate_schedule(
         for _, sv, _ in _non_term_slack_vars:
             model.add(_max_sk >= sv)
             model.add(_min_sk <= sv)
-        _sk_spread = model.new_int_var(0, _sk_ub, "slack_spread")
-        model.add(_sk_spread == _max_sk - _min_sk)
+        # 優化 #20:_sk_spread 原為別名 int_var,改用線性表達式(省 1 int_var + 1 等式)
         _SK_SPREAD_BASE = pen("SKILL_SPREAD_PENALTY", 400)
-        penalties.append(_sk_spread * int(_SK_SPREAD_BASE * FAIR_MULT))
+        penalties.append((_max_sk - _min_sk) * int(_SK_SPREAD_BASE * FAIR_MULT))
         # 方案 C:實驗性硬約束 slack 差 ≤ N(default 0=關;1=強制大家 slack 最多差 1 天)
         # 離職者已排除在集合外
         _slack_hard_cap = pen("SLACK_SPREAD_HARD_CAP", 0)
