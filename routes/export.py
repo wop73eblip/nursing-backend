@@ -182,24 +182,10 @@ def _build_matrix_excel(
             c.alignment = center; c.border = thin; c.font = bold_font
         ri += 1
 
-    # ── 底部區塊①:D/E/N 資深人數(每日,公式) — 範圍 = 資深 group 的連續列
-    ri += 1
-    _senior_r = groups_range.get(0)   # [start_row, end_row] or None
-    for sname in ("D", "E", "N"):
-        label = ws.cell(row=ri, column=1, value=f"{sname} 資深")
-        label.font = bold_font; label.alignment = center; label.border = thin; label.fill = fill_header
-        for ci, d_str in enumerate(cycle_dates, 2):
-            if _senior_r:
-                _col = openpyxl.utils.get_column_letter(ci)
-                c = ws.cell(row=ri, column=ci,
-                            value=f'=COUNTIF({_col}{_senior_r[0]}:{_col}{_senior_r[1]},"{sname}")')
-            else:
-                c = ws.cell(row=ri, column=ci, value=0)
-            c.alignment = center; c.border = thin; c.font = norm_font
-            if ci in weekend_cols: c.fill = fill_weekend
-        ri += 1
+    # ── 底部區塊①(D/E/N 資深) 已移除:暫時班表用不到此統計
 
     # ── 底部區塊③:D/E/N 總數(每日,公式;新人和行政不計入,所以範圍= group 0+2 連續列)
+    ri += 1
     _total_start = None
     _total_end = None
     for _g in (0, 2):
