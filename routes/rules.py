@@ -9,6 +9,52 @@ from db import supabase
 router = APIRouter()
 
 
+# ── 操作紀錄輔助:top-level diff(前端送 /rules 時 payload top keys 即 scheduling/penalties/
+# shift_restrictions/forbidden_pairs/shifts/extra_off_this_cycle/prev_cycle_counts 等,
+# 對每個被動到的 key 寫一筆 log;penaltyForm 類 dict 另對 sub-key 再細 diff 填入 detail.sub_changes)
+def _diff_top_level(before: dict, after: dict) -> list[dict]:
+    changes: list[dict] = []
+    all_keys = set((before or {}).keys()) | set((after or {}).keys())
+    for k in sorted(all_keys):
+        b = (before or {}).get(k)
+        a = (after or {}).get(k)
+        if b == a:
+            continue
+        entry: dict = {"key": k}
+        # 若 before/after 皆 dict,再拆 sub_changes(e.g. penalties 下每個 penalty key)
+        if isinstance(b, dict) and isinstance(a, dict):
+            sub = []
+            sub_keys = set(b.keys()) | set(a.keys())
+            for sk in sorted(sub_keys):
+                if b.get(sk) != a.get(sk):
+                    sub.append({"key": sk, "before": b.get(sk), "after": a.get(sk)})
+            entry["sub_changes"] = sub
+        else:
+            entry["before"] = b
+            entry["after"] = a
+        changes.append(entry)
+    return changes
+
+
+def _write_rule_log(operator_uid: str, operator_role: str, changes: list[dict]) -> None:
+    if not changes:
+        return
+    try:
+        supabase.table("shift_logs").insert({
+            "nurse_uid": None,
+            "date": None,
+            "before_shift": None,
+            "shift": None,
+            "changed_by": operator_uid,
+            "operator_uid": operator_uid,
+            "operator_role": operator_role,
+            "action": "rule_change",
+            "detail": {"changes": changes},
+        }).execute()
+    except Exception:
+        pass
+
+
 class RulesUpdate(BaseModel):
     rules: dict
 
@@ -117,8 +163,11 @@ def save_rules(
 ):
     existing = supabase.table("rules").select("id", "data").limit(1).execute()
     final_data: dict = {}
+    # 記下 before 用於 log diff
+    _before_data: dict = {}
     if existing.data:
         current_data = existing.data[0].get("data") or {}
+        _before_data = {k: current_data.get(k) for k in (body.rules or {}).keys()}  # 只對送出的 top keys 做 diff
         incoming = dict(body.rules)
         # modules 特殊處理:依 key 合併(更新有送的、保留沒送的),
         # 讓「排班後台」「學習系統後台」各自只送自己那張卡也不會蓋掉對方。
@@ -141,6 +190,14 @@ def save_rules(
             "data": body.rules,
         }).execute()
         final_data = body.rules
+    # 操作紀錄:對送出 payload 的 top-level keys 計算 before/after diff,寫一筆 log
+    _after_sent = {k: final_data.get(k) for k in (body.rules or {}).keys()}
+    _changes = _diff_top_level(_before_data, _after_sent)
+    _write_rule_log(
+        operator_uid=current_user.get("sub") or current_user.get("uid") or "",
+        operator_role=current_user.get("role") or "",
+        changes=_changes,
+    )
     # 回傳儲存後實際的筆數,讓前端可以 verify 寫入成功
     return {
         "message": "規則已儲存",

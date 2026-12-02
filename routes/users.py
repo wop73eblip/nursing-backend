@@ -14,6 +14,31 @@ from db import supabase
 router = APIRouter()
 
 
+# ── 操作紀錄:帳號相關動作統一寫入 shift_logs (action=user_create/user_update/...)
+# 失敗不致命(不影響主要 CRUD)。nurse_uid 填被操作的 target uid,detail 存細節。
+def _write_user_log(
+    operator_uid: str,
+    operator_role: str,
+    action: str,
+    target_uid: Optional[str],
+    detail: Optional[dict] = None,
+) -> None:
+    try:
+        supabase.table("shift_logs").insert({
+            "nurse_uid": target_uid,
+            "date": None,
+            "before_shift": None,
+            "shift": None,
+            "changed_by": operator_uid,
+            "operator_uid": operator_uid,
+            "operator_role": operator_role,
+            "action": action,
+            "detail": detail or {},
+        }).execute()
+    except Exception:
+        pass
+
+
 class UserCreate(BaseModel):
     uid: str
     password: str
@@ -98,6 +123,18 @@ def create_user(
         "note": user.note,
         "sort_order": sort_order,
     }).execute()
+    _write_user_log(
+        operator_uid=current_user.get("sub") or "",
+        operator_role=current_user.get("role") or "",
+        action="user_create",
+        target_uid=uid_new,
+        detail={
+            "name": user.name, "role": user.role, "level": user.level,
+            "attr": user.attr, "halftime": user.halftime,
+            "admin_staff": user.admin_staff, "is_trainee": user.is_trainee,
+            "mentor_uid": user.mentor_uid, "note": user.note,
+        },
+    )
     return {"message": "帳號建立成功", "uid": uid_new}
 
 
@@ -131,7 +168,22 @@ def patch_user(
             raise HTTPException(status_code=403, detail="權限不足")
 
     if update_data:
+        # 讀 before,算 diff
+        _before_res = supabase.table("users").select(",".join(update_data.keys())).eq("uid", uid).single().execute()
+        _before = _before_res.data or {}
         supabase.table("users").update(update_data).eq("uid", uid).execute()
+        _changes = []
+        for k, v in update_data.items():
+            if _before.get(k) != v:
+                _changes.append({"key": k, "before": _before.get(k), "after": v})
+        if _changes:
+            _write_user_log(
+                operator_uid=requester or "",
+                operator_role=requester_role or "",
+                action="user_update",
+                target_uid=uid,
+                detail={"changes": _changes},
+            )
     return {"message": "更新成功"}
 
 
@@ -163,6 +215,13 @@ def reset_password(
     supabase.table("users").update({
         "password_hash": get_password_hash(body.new_password)
     }).eq("uid", uid).execute()
+    _write_user_log(
+        operator_uid=current_user.get("sub") or "",
+        operator_role=current_user.get("role") or "",
+        action="user_reset_password",
+        target_uid=uid,
+        detail={},  # 不記密碼內容
+    )
     return {"message": "密碼已重設"}
 
 
@@ -173,7 +232,16 @@ def delete_user(
 ):
     if uid == current_user.get("sub"):
         raise HTTPException(status_code=400, detail="無法刪除自己的帳號")
+    # 先讀 target 資料做 log 備份
+    _snap = supabase.table("users").select("name, role, level").eq("uid", uid).single().execute()
     supabase.table("users").delete().eq("uid", uid).execute()
+    _write_user_log(
+        operator_uid=current_user.get("sub") or "",
+        operator_role=current_user.get("role") or "",
+        action="user_delete",
+        target_uid=uid,
+        detail=_snap.data or {},
+    )
     return {"message": "帳號已刪除"}
 
 
@@ -184,6 +252,13 @@ def reorder_users(
 ):
     for i, uid in enumerate(order):
         supabase.table("users").update({"sort_order": i}).eq("uid", uid).execute()
+    _write_user_log(
+        operator_uid=current_user.get("sub") or "",
+        operator_role=current_user.get("role") or "",
+        action="user_reorder",
+        target_uid=None,
+        detail={"order": order, "count": len(order)},
+    )
     return {"message": "排序已更新"}
 
 
