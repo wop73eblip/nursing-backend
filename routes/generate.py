@@ -401,6 +401,13 @@ def generate_schedule(
                 _partial_days = list(range(_partial_start, _eff))   # eff_days 不含,所以 [start, eff)
                 if _partial_days:
                     model.add(sum(b[m][_t][3] for _t in _partial_days) >= 1)
+            # 離職者最後上班日(= terminated_at 當天)硬約束:禁 E、禁 N
+            # 只允許 D / OFF / LEAVE_ADJUST(V、員、喪、延休、補休、調移)/ 半
+            # 若用戶預填 E/N 到該日 → 本條與 lock 衝突,solver 回 INFEASIBLE(用戶預期的硬失敗)
+            _t_last = _dep["term_date_idx"]
+            if 0 <= _t_last < n:
+                model.add(b[m][_t_last][1] == 0)   # 禁 E
+                model.add(b[m][_t_last][2] == 0)   # 禁 N
 
         for t, d_str in enumerate(cycle_dates):
             key = (uid, d_str)
