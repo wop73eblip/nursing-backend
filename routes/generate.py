@@ -1428,7 +1428,7 @@ def generate_schedule(
             min_sw = num_types - 1               # 必要換班數（2種班=1、DEN=2、固定班=0）
             max_gap = weekly_max_off_total       # Rule7 限制最大連續 OFF
             E = int(pen("EXCESS_SWITCH_PENALTY", 1500) * SWITCH_MULT)   # 多餘換班扣分（超過必要數的每次）
-            R = int(pen("DIRECT_SWITCH_PENALTY", 500) * SWITCH_MULT)    # 沒休就換加扣（直接切換，必要或多餘皆計）
+            R = int(pen("DIRECT_SWITCH_PENALTY", 1000) * SWITCH_MULT)   # 沒休就換加扣（直接切換，必要或多餘皆計）
 
             all_sw_vars = []      # 每一次換班（含直接與隔OFF）
             direct_sw_vars = []   # 直接沒休就換（g=0）
@@ -1469,6 +1469,15 @@ def generate_schedule(
                 # 沒休就換：每次直接切換另加扣 R（必要或多餘皆計）
                 if direct_sw_vars:
                     penalties.append(sum(direct_sw_vars) * R)
+                    # 硬上限：每人全週期「沒休就換」次數 ≤ DIRECT_SWITCH_HARD_CAP（0 = 關閉；離職者跳過，樣本小易 INFEASIBLE）
+                    _dsw_hard_cap = pen("DIRECT_SWITCH_HARD_CAP", 1)
+                    _dep_here_dsw = dep_info.get(nurses[m]["uid"])
+                    if _dep_here_dsw:
+                        print(f"[DSW] {nurse_name} 離職者,跳過沒休就換硬上限(eff_days={_dep_here_dsw['eff_days']}/{n})")
+                    elif _dsw_hard_cap > 0:
+                        _a_dsw = model.new_bool_var(f"a_dsw_hard_{m}")
+                        model.add(sum(direct_sw_vars) <= _dsw_hard_cap).only_enforce_if(_a_dsw)
+                        assume_reg.append((_a_dsw, f"沒休就換次數 ≤ {_dsw_hard_cap} — {nurse_name}"))
                 # 反向班換班額外罰(硬規則已擋未隔 OFF,此為合法反向的軟罰)
                 _rev_pen = int(pen("REVERSE_SWITCH_PENALTY", 500) * SWITCH_MULT)
                 if _rev_pen > 0 and reverse_sw_vars:
