@@ -32,6 +32,7 @@ def generate_schedule(
     profile: str = "balanced",   # smooth=順班優先 / fair=公平優先 / balanced=預設
     seed: int = 0,                # 前端指定 seed(0=用預設);balanced 會自動 fallback 到下一個 seed
     random_search: int = 0,       # 1=啟用 CP-SAT 隨機探索(randomize_search),適合 seed 都卡住時
+    debug_skip: str = "",         # 除錯:逗號分隔要跳過的硬規則(優先於環境變數 DEBUG_SKIP_RULES)
     body: dict = Body(default={}),   # 可選 body:{"hint_schedules": {uid: {date: shift}}} 供暖啟動
     current_user: dict = Depends(require_roles("admin", "superadmin", "dual")),
 ):
@@ -47,7 +48,11 @@ def generate_schedule(
     overwrite_confirmed = False
 
     # 除錯用：DEBUG_SKIP_RULES=rule4,one17,... 可停用特定硬規則群組（生產環境不設定即無作用）
-    DEBUG_SKIP = set(filter(None, os.getenv("DEBUG_SKIP_RULES", "").split(",")))
+    # query param debug_skip 優先(方便逐個試)
+    _skip_src = debug_skip or os.getenv("DEBUG_SKIP_RULES", "")
+    DEBUG_SKIP = set(filter(None, _skip_src.split(",")))
+    if DEBUG_SKIP:
+        print(f"[DEBUG_SKIP] 已跳過硬規則:{sorted(DEBUG_SKIP)}")
 
     # ── 讀取規則
     rules_res = supabase.table("rules").select("*").limit(1).execute()
@@ -597,7 +602,7 @@ def generate_schedule(
                 )
                 if not locked_work:
                     free_in_week.append(t)
-            if free_in_week:
+            if free_in_week and "weekly_rest" not in DEBUG_SKIP:
                 week_rest_sum = sum(b[m][t][3] for t in rest_eligible)
                 # 優化 #3:S2 與 S3 互斥(S3 ≥2 完全蘊涵 S2 ≥1,開 S3 就不建 S2)
                 # 省掉 N 個 bool + N 條 reification + N 個 assume_reg 項(20人×4週=80項)
@@ -1268,7 +1273,7 @@ def generate_schedule(
         else:
             _iso_per_cap = pen("ISO_MAX_PER_NURSE_HT", 1) if is_ht else pen("ISO_MAX_PER_NURSE", 2)
         # 優化 #16:當孤立日可能出現數 ≤ 上限,約束恆成立 → 跳過避免污染 unsat core
-        if _iso_per_cap >= 0 and _iso_vars_m and len(_iso_vars_m) > _iso_per_cap:
+        if _iso_per_cap >= 0 and _iso_vars_m and len(_iso_vars_m) > _iso_per_cap and "iso_per" not in DEBUG_SKIP:
             _a_iso_m = model.new_bool_var(f"a_iso_per_{m}")
             model.add(sum(_iso_vars_m) <= _iso_per_cap).only_enforce_if(_a_iso_m)
             _tag = "離職者" if _is_dep_here else ("半職" if is_ht else "全職")
@@ -1402,7 +1407,7 @@ def generate_schedule(
             _dep_here = dep_info.get(nurses[m]["uid"])
             if _dep_here:
                 print(f"[S11] {_nurse_name_here} 離職者,跳過段數上限(eff_days={_dep_here['eff_days']}/{n})")
-            elif _seg_hard_cap > 0:   # 0 = 關掉硬規則
+            elif _seg_hard_cap > 0 and "seg_hard" not in DEBUG_SKIP:   # 0 = 關掉硬規則
                 _a_seg = model.new_bool_var(f"a_seg_hard_{m}")
                 model.add(sum(_all_seg_starts_this_m) <= _seg_hard_cap).only_enforce_if(_a_seg)
                 assume_reg.append((_a_seg, f"{attr}班種段數加總 ≤ {_seg_hard_cap} — {_nurse_name_here}"))
@@ -1499,9 +1504,10 @@ def generate_schedule(
                     model.add(sum(all_sw_vars) <= _sw_cap).only_enforce_if(_a_sw_m)
                     assume_reg.append((_a_sw_m, f"每人換班次數 ≤ {_sw_cap} — {nurse_name}"))
 
-    # ── 孤立日總數硬上限: -1 = 不限制;0 = 完全禁止(≤0);N>0 = 上限 N
-    _ISO_TOTAL_MAX = pen("ISOLATED_MAX_TOTAL", 0)
-    if _ISO_TOTAL_MAX >= 0 and _all_iso_vars:
+    # ── 孤立日總數硬上限: -1 = 不限制(預設);0 = 完全禁止(≤0);N>0 = 上限 N
+    # 歷史預設為 0,但與 ISO_MAX_PER_NURSE(預設 2)邏輯衝突 — 改為 -1 讓 per-nurse H18 當真正把關
+    _ISO_TOTAL_MAX = pen("ISOLATED_MAX_TOTAL", -1)
+    if _ISO_TOTAL_MAX >= 0 and _all_iso_vars and "iso_total" not in DEBUG_SKIP:
         model.add(sum(_all_iso_vars) <= _ISO_TOTAL_MAX)
         _lbl = "禁止任何孤立日" if _ISO_TOTAL_MAX == 0 else f"全體孤立日總數 ≤ {_ISO_TOTAL_MAX}"
         print(f"[ISO_LIMIT] 加硬上限:{_lbl}")
