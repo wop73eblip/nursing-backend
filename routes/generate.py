@@ -410,14 +410,17 @@ def generate_schedule(
                 _partial_days = list(range(_partial_start, _eff))   # eff_days 不含,所以 [start, eff)
                 if _partial_days:
                     model.add(sum(b[m][_t][3] for _t in _partial_days) >= 1)
-            # 離職者最後上班日(= terminated_at 當天)硬約束:禁 E、禁 N
-            # 只允許 D / OFF / LEAVE_ADJUST(V、員、喪、延休、補休、調移)/ 半
-            # 若用戶預填 E/N 到該日 → 本條與 lock 衝突,solver 回 INFEASIBLE(用戶預期的硬失敗)
-            # DEBUG_SKIP_RULES=term_last_day 可關閉此條(用於診斷 INFEASIBLE)
+            # 離職者最後上班日(= terminated_at 當天):偏好禁 E、禁 N(交接彈性,只允許 D/OFF/LEAVE_ADJUST)
+            # 改為純軟規則(只罰,不硬擋),避免與其他硬規則(離職者 iso_per=0 + rule7 連 OFF 上限)夾擊造成 INFEASIBLE
+            # 典型衝突案例:預填 12/25,12/26 OFF + 12/28+ 鎖 OFF + 離職者 iso_per=0 + rule7 連 OFF 上限 3
+            #   → 12/27 既不能 D(孤立日)也不能 OFF(連 4 OFF);若 N/E 也禁 → 解空間歸零
+            # DEBUG_SKIP_RULES=term_last_day 可關閉此條罰則(用於診斷)
             _t_last = _dep["term_date_idx"]
             if 0 <= _t_last < n and "term_last_day" not in DEBUG_SKIP:
-                model.add(b[m][_t_last][1] == 0)   # 禁 E
-                model.add(b[m][_t_last][2] == 0)   # 禁 N
+                _tld_pen = pen("TERM_LAST_DAY_PENALTY", 5000)
+                if _tld_pen > 0:
+                    # 當 _t_last 為 E 或 N 時各罰一次(單日最多罰一次,因 E+N 不能同時為 1)
+                    penalties.append((b[m][_t_last][1] + b[m][_t_last][2]) * _tld_pen)
 
         for t, d_str in enumerate(cycle_dates):
             key = (uid, d_str)
@@ -1266,10 +1269,11 @@ def generate_schedule(
             _iso_vars_m.append(iso)
         # 每人孤立日硬上限(H17):全職 default 1,半職 default 2(密度稀,給多 1 個 buffer)
         # -1 = 不限制;0 = 完全禁止(≤0);N>0 = 上限 N
-        # 優化 #14:離職者強制禁止孤立日(樣本數少,孤立日對短週期衝擊比例過大)
+        # 離職者:原設 0(樣本數少),但會與「最後上班日被預填 OFF 夾擊」情境衝突(典型:預填前兩天 OFF + 終止後鎖 OFF
+        #   → 最後上班日無論 D/N/OFF 都違規)→ 改用 DEP_ISO_MAX_PER_NURSE 預設 1 允許一個孤立日當逃生口
         _is_dep_here = uid in dep_info
         if _is_dep_here:
-            _iso_per_cap = 0
+            _iso_per_cap = pen("DEP_ISO_MAX_PER_NURSE", 1)
         else:
             _iso_per_cap = pen("ISO_MAX_PER_NURSE_HT", 1) if is_ht else pen("ISO_MAX_PER_NURSE", 2)
         # 優化 #16:當孤立日可能出現數 ≤ 上限,約束恆成立 → 跳過避免污染 unsat core
