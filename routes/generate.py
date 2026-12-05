@@ -193,6 +193,9 @@ def generate_schedule(
         except (ValueError, TypeError):
             pass
     dep_info: dict[str, dict] = {}
+    # [DIAG] 列出所有 nurse 的 terminated_at 原始值,方便 debug「不該離職卻被當離職」
+    for _nu in nurses:
+        print(f"[DIAG-TERM] uid={_nu.get('uid')} name={_nu.get('name')} terminated_at={_nu.get('terminated_at')!r}")
     for _nu in nurses:
         _t_str = _nu.get("terminated_at")
         if not _t_str:
@@ -206,6 +209,7 @@ def generate_schedule(
         _eff = (_t_date - start_d).days + 1
         if _eff <= 0:
             continue
+        print(f"[DIAG-TERM] → DEP_INFO ADD uid={_nu.get('uid')} name={_nu.get('name')} term={_t_str} eff={_eff}")
         _full = _eff // 7
         _partial = _eff % 7
         # 在職期間的國定假日天數(start_d <= h <= _t_date)
