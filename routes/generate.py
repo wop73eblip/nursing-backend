@@ -2290,6 +2290,13 @@ def generate_schedule(
                     sched[t] = orig  # 行政班：保留原班碼
                 elif orig in REST_CODES and orig != "OFF":
                     sched[t] = orig  # 應休類（如半）：保留原班碼
+        # 離職後的天數:內部模型鎖為 OFF(方便 CP-SAT 建模),但對外顯示用「-」代表離職,
+        # 這樣前端/報表不會把離職後日子誤算成休假、也不會跟 rule7/iso_per 概念混淆
+        _dep_rend = dep_info.get(nurse["uid"])
+        if _dep_rend:
+            _eff_rend = _dep_rend["eff_days"]
+            for _t in range(_eff_rend, n):
+                sched[_t] = "-"
         schedules[nurse["uid"]] = sched
 
     # ── 人力不足警告(改用「實際計算」而不是 solver 決策變數,避免 solver FEASIBLE 時 slack_var
