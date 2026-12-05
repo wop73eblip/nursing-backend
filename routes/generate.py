@@ -1946,7 +1946,7 @@ def generate_schedule(
                 # 最終 fallback:重設 minimize 為常數(等效清除)
                 model.minimize(0)
             diag_solver = cp_model.CpSolver()
-            diag_solver.parameters.max_time_in_seconds = float(os.getenv("DIAG_SOLVE_SECONDS", "45"))
+            diag_solver.parameters.max_time_in_seconds = float(os.getenv("DIAG_SOLVE_SECONDS", "180"))
             diag_solver.parameters.num_workers = 8
             diag_status = diag_solver.solve(model)
             print(f"[SOLVE-DIAG] status={diag_solver.status_name(diag_status)}  wall_time={diag_solver.wall_time:.1f}s")
@@ -1979,6 +1979,15 @@ def generate_schedule(
                         core_labels.append(lbl)
             except Exception as _e:
                 print(f"[SOLVE] core 解析失敗: {_e}")
+            # Log 衝突核心到 Railway logs,方便診斷
+            if core_labels:
+                print(f"[INFEASIBLE-CORE] 發現 {len(core_labels)} 條衝突硬規則:")
+                for _lbl in core_labels[:20]:
+                    print(f"  ⚠ {_lbl}")
+                if len(core_labels) > 20:
+                    print(f"  … 另有 {len(core_labels) - 20} 條")
+            else:
+                print(f"[INFEASIBLE-CORE] 無法取得 core(diag 可能 timeout);main status={solver.status_name(status)} diag status={diag_solver.status_name(diag_status) if diag_solver else 'N/A'}")
         if not core_labels and diag_status is not None and diag_status not in (
             cp_model.INFEASIBLE, cp_model.OPTIMAL, cp_model.FEASIBLE
         ):
