@@ -408,8 +408,9 @@ def generate_schedule(
             # 離職者最後上班日(= terminated_at 當天)硬約束:禁 E、禁 N
             # 只允許 D / OFF / LEAVE_ADJUST(V、員、喪、延休、補休、調移)/ 半
             # 若用戶預填 E/N 到該日 → 本條與 lock 衝突,solver 回 INFEASIBLE(用戶預期的硬失敗)
+            # DEBUG_SKIP_RULES=term_last_day 可關閉此條(用於診斷 INFEASIBLE)
             _t_last = _dep["term_date_idx"]
-            if 0 <= _t_last < n:
+            if 0 <= _t_last < n and "term_last_day" not in DEBUG_SKIP:
                 model.add(b[m][_t_last][1] == 0)   # 禁 E
                 model.add(b[m][_t_last][2] == 0)   # 禁 N
 
@@ -1477,13 +1478,14 @@ def generate_schedule(
                     # 語意對齊 ISO_MAX_PER_NURSE 等：-1=不限制；0=完全禁止；N>0=上限 N。離職者跳過，樣本小易 INFEASIBLE
                     _dsw_hard_cap = pen("DIRECT_SWITCH_HARD_CAP", 1)
                     _dep_here_dsw = dep_info.get(nurses[m]["uid"])
+                    _nurse_name_dsw = nurses[m].get("name") or nurses[m].get("uid")  # 用當前 m 的真實名字(避免 stale nurse_name)
                     if _dep_here_dsw:
-                        print(f"[DSW] {nurse_name} 離職者,跳過沒休就換硬上限(eff_days={_dep_here_dsw['eff_days']}/{n})")
+                        print(f"[DSW] {_nurse_name_dsw} 離職者,跳過沒休就換硬上限(eff_days={_dep_here_dsw['eff_days']}/{n})")
                     elif _dsw_hard_cap >= 0:
                         _a_dsw = model.new_bool_var(f"a_dsw_hard_{m}")
                         model.add(sum(direct_sw_vars) <= _dsw_hard_cap).only_enforce_if(_a_dsw)
                         _lbl_dsw = "禁止任何沒休就換" if _dsw_hard_cap == 0 else f"沒休就換次數 ≤ {_dsw_hard_cap}"
-                        assume_reg.append((_a_dsw, f"{_lbl_dsw} — {nurse_name}"))
+                        assume_reg.append((_a_dsw, f"{_lbl_dsw} — {_nurse_name_dsw}"))
                 # 反向班換班額外罰(硬規則已擋未隔 OFF,此為合法反向的軟罰)
                 _rev_pen = int(pen("REVERSE_SWITCH_PENALTY", 500) * SWITCH_MULT)
                 if _rev_pen > 0 and reverse_sw_vars:
