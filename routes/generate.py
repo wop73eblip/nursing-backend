@@ -33,6 +33,9 @@ def generate_schedule(
     seed: int = 0,                # 前端指定 seed(0=用預設);balanced 會自動 fallback 到下一個 seed
     random_search: int = 0,       # 1=啟用 CP-SAT 隨機探索(randomize_search),適合 seed 都卡住時
     debug_skip: str = "",         # 除錯:逗號分隔要跳過的硬規則(優先於環境變數 DEBUG_SKIP_RULES)
+    skip_locks_for: str = "",     # 除錯:逗號分隔 uid,跳過這些護理師的預填(用於 bisection 找兇手)
+    skip_cells: str = "",         # 除錯:逗號分隔 uid:date,跳過這些特定格(用於細粒度 bisection)
+    two_phase: int = 0,           # 1=兩階段求解(Phase1 找可行解 → Phase2 暖啟動優化),適合硬約束多卡 UNKNOWN 場景
     body: dict = Body(default={}),   # 可選 body:{"hint_schedules": {uid: {date: shift}}} 供暖啟動
     current_user: dict = Depends(require_roles("admin", "superadmin", "dual")),
 ):
@@ -51,6 +54,16 @@ def generate_schedule(
     # query param debug_skip 優先(方便逐個試)
     _skip_src = debug_skip or os.getenv("DEBUG_SKIP_RULES", "")
     DEBUG_SKIP = set(filter(None, _skip_src.split(",")))
+    SKIP_LOCKS_UIDS = set(filter(None, (skip_locks_for or "").split(",")))
+    SKIP_CELLS = set()  # set of (uid, date_str) tuples
+    for _item in filter(None, (skip_cells or "").split(",")):
+        if ":" in _item:
+            _u, _d = _item.split(":", 1)
+            SKIP_CELLS.add((_u.strip(), _d.strip()))
+    if SKIP_LOCKS_UIDS:
+        print(f"[SKIP_LOCKS_FOR] 跳過預填:{sorted(SKIP_LOCKS_UIDS)}", flush=True)
+    if SKIP_CELLS:
+        print(f"[SKIP_CELLS] 跳過特定格:{sorted(SKIP_CELLS)}", flush=True)
     if DEBUG_SKIP:
         print(f"[DEBUG_SKIP] 已跳過硬規則:{sorted(DEBUG_SKIP)}")
 
@@ -424,7 +437,7 @@ def generate_schedule(
 
         for t, d_str in enumerate(cycle_dates):
             key = (uid, d_str)
-            if "locks" in DEBUG_SKIP or key not in existing:
+            if "locks" in DEBUG_SKIP or uid in SKIP_LOCKS_UIDS or (uid, d_str) in SKIP_CELLS or key not in existing:
                 continue
             # 離職者:離職日之後的天數一律忽略預填(即使 DB 殘留,也被 terminated_days_m 鎖 OFF 覆蓋)
             if t in terminated_days_m:
@@ -605,7 +618,8 @@ def generate_schedule(
                 )
                 if not locked_work:
                     free_in_week.append(t)
-            if free_in_week and "weekly_rest" not in DEBUG_SKIP:
+            if free_in_week and "weekly_rest" not in DEBUG_SKIP and not is_ht:
+                # 半職跳過:應休天數本來就多(part_off 預設 19),勞基法一例一休主要針對全職
                 week_rest_sum = sum(b[m][t][3] for t in rest_eligible)
                 # 優化 #3:S2 與 S3 互斥(S3 ≥2 完全蘊涵 S2 ≥1,開 S3 就不建 S2)
                 # 省掉 N 個 bool + N 條 reification + N 個 assume_reg 項(20人×4週=80項)
@@ -844,6 +858,8 @@ def generate_schedule(
 
     # ── 班別限制(shift_restrictions):某護理師某段日期若排上班只能是指定 work 班
     # 休假類(OFF/V/員/喪…)不受限;預填已鎖的格直接跳過(不覆蓋預填)
+    # per-cell 班別限制表:SA polish 要讀這個,否則會把限制排好的 D 換成 attr 允許但限制禁的 E
+    _sr_banned_cells: dict[tuple[int, int], set[int]] = {}
     print(f"[SHIFT_RESTRICTIONS] 讀到 {len(_shift_restrictions_list)} 條", flush=True)
     if _shift_restrictions_list and "shift_restrictions" not in DEBUG_SKIP:
         _uid_to_m = {nurses[_mm].get("uid"): _mm for _mm in range(M)}
@@ -880,6 +896,8 @@ def generate_schedule(
                     continue
                 for _si in _banned_si:
                     model.add(b[_mm][_t][_si] == 0)
+                # 同時記錄到 per-cell 禁班表,給後面 SA polish 用
+                _sr_banned_cells.setdefault((_mm, _t), set()).update(_banned_si)
                 _cells_touched += 1
             _applied_count += 1
             _n_name = nurses[_mm].get("name") or _uid
@@ -1789,6 +1807,55 @@ def generate_schedule(
         _first_seed = _pool[0]
 
     _used_seed = _first_seed
+
+    # ── 兩階段求解(two_phase=1 時啟用):先 stop-after-first-solution 找可行解 → 當 hint 餵給主 solver
+    # 動機:原本單階段在硬約束多/預填密的場景會卡在搜尋可行解階段(UNKNOWN 120s)。
+    # 兩階段把「找可行」和「找優化」切開,Phase 1 大幅降低 solver 剪枝負擔。
+    # 失敗退回機制:Phase 1 若也找不到,直接進原有單階段邏輯(hint 沒設,等於沒影響)。
+    if two_phase == 1:
+        print(f"[TWO_PHASE] 啟用兩階段求解", flush=True)
+        _p1_solver = cp_model.CpSolver()
+        _p1_secs = pen_float("P1_SOLVE_SECONDS", 80.0)
+        _p1_solver.parameters.max_time_in_seconds = _p1_secs
+        _p1_solver.parameters.num_workers = pen("MAIN_SOLVE_WORKERS", 4)
+        _p1_solver.parameters.stop_after_first_solution = True
+        _p1_solver.parameters.random_seed = _first_seed
+        print(f"[TWO_PHASE] Phase 1 尋找可行解(timeout={_p1_secs:.0f}s, seed={_first_seed})", flush=True)
+        _p1_status = _p1_solver.solve(model)
+        print(f"[TWO_PHASE] Phase 1 status={_p1_solver.status_name(_p1_status)}  wall={_p1_solver.wall_time:.1f}s", flush=True)
+        if _p1_status in (cp_model.FEASIBLE, cp_model.OPTIMAL):
+            # Phase 1 成功 → 把所有 b[m][t][s] 設為 hint,主 solver 以此為暖啟動
+            _hint_cnt = 0
+            for _m in range(M):
+                for _t in range(n):
+                    for _s in range(4):
+                        try:
+                            model.add_hint(b[_m][_t][_s], _p1_solver.value(b[_m][_t][_s]))
+                            _hint_cnt += 1
+                        except Exception:
+                            pass
+            print(f"[TWO_PHASE] Phase 2 以 {_hint_cnt} 個 hint 暖啟動主 solver", flush=True)
+        elif _p1_status == cp_model.INFEASIBLE:
+            # Phase 1 證明 INFEASIBLE → 立刻取 unsat core 定位到底哪條規則死結
+            try:
+                _assumption_bools = [a for a, _ in assume_reg]
+                _core = _p1_solver.sufficient_assumptions_for_infeasibility() if hasattr(_p1_solver, "sufficient_assumptions_for_infeasibility") else []
+                _core_set = set(_core)
+                _culprits = [label for a, label in assume_reg if a.index in _core_set]
+                if _culprits:
+                    print(f"[TWO_PHASE] Phase 1 INFEASIBLE 兇手 ({len(_culprits)} 條):", flush=True)
+                    for _c in _culprits[:20]:
+                        print(f"  → {_c}", flush=True)
+                    if len(_culprits) > 20:
+                        print(f"  → (另有 {len(_culprits)-20} 條)", flush=True)
+                else:
+                    print(f"[TWO_PHASE] Phase 1 INFEASIBLE 但 unsat core 空(propagation 階段死結,規則無 assume var 包裝)", flush=True)
+            except Exception as _e:
+                print(f"[TWO_PHASE] 取 unsat core 失敗: {_e}", flush=True)
+            print(f"[TWO_PHASE] Phase 1 INFEASIBLE → 退回單階段", flush=True)
+        else:
+            print(f"[TWO_PHASE] Phase 1 無可行解({_p1_solver.status_name(_p1_status)}) → 退回單階段", flush=True)
+
     solver = _build_solver(seed=_first_seed)
     print(f"[SOLVE] profile={profile} using seed={_first_seed}{' (random_search=ON)' if random_search else ''}")
     status = solver.solve(model)
@@ -2184,6 +2251,18 @@ def generate_schedule(
                                 _sa_fixed_cells.add((_mi, _t))
                     # 第一天 lock:若 lock_first_day 且 t==0 且無 existing → 也不鎖(讓 SA 可動)
                     #   若有 existing 已由上一段涵蓋
+            # ★ bug fix:shift_restrictions 格也鎖住,否則 SA 會把 CP-SAT 排好的 D 換成 attr 允許但限制禁的 E
+            if _sr_banned_cells:
+                _sr_locked = 0
+                for (_mi, _t), _banned in _sr_banned_cells.items():
+                    _cur = _sa_assign.get((_mi, _t), 3)
+                    # 當前 solver 值在禁班集合中代表 CP-SAT 已違反(理論上不該發生);否則鎖住防 SA 偷換
+                    if _cur not in _banned:
+                        if (_mi, _t) not in _sa_fixed_cells:
+                            _sa_fixed_cells.add((_mi, _t))
+                            _sr_locked += 1
+                if _sr_locked:
+                    print(f"[SA] 班別限制鎖格 {_sr_locked} 格(SA 不可動)", flush=True)
             # 每人 attr 相關資訊
             _sa_attr_map = {_m: (nurses[_m].get("attr") or "輪班DEN") for _m in range(M)}
             _sa_halftime = {_m: bool(nurses[_m].get("halftime")) for _m in range(M)}
