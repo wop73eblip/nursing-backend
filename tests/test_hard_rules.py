@@ -5,6 +5,8 @@ from collections import Counter
 REST_LIKE = {"OFF", "半"}
 LEAVE_ADJUST_LIKE = {"V", "員", "喪", "延休", "補休", "調移"}
 ADMIN_LIKE = {"會", "公", "書記", "書"}
+# 離職後顯示符號:人已不在醫院,既不算上班也不算休假,所有硬規則都跳過該天
+TERMINATED = {"-"}
 
 
 def _shift_at(sched, date_str):
@@ -87,7 +89,8 @@ class TestH9_ConsecutiveWork:
             consec = 0
             for d in cycle_dates:
                 s = _shift_at(sched, d)
-                if s in REST_LIKE or s in LEAVE_ADJUST_LIKE:
+                # 離職後 "-":人不在,視同斷開連續計算(既非上班也非休假)
+                if s in REST_LIKE or s in LEAVE_ADJUST_LIKE or s in TERMINATED:
                     consec = 0
                 else:
                     consec += 1
@@ -140,11 +143,12 @@ class TestH6_OneOffPerWeek:
                 # 只驗完整週(涵蓋 5-7 天)避免週期首尾誤判
                 if len(days) < 5:
                     continue
-                # 排除該週全部是 LA 的情況
+                # 排除該週全部是 LA 或離職的情況
                 rest_count = sum(1 for d in days if _shift_at(sched, d) in REST_LIKE)
                 la_count = sum(1 for d in days if _shift_at(sched, d) in LEAVE_ADJUST_LIKE)
-                # 若整週幾乎都 LA,跳過
-                if la_count >= len(days) - 1:
+                term_count = sum(1 for d in days if _shift_at(sched, d) in TERMINATED)
+                # 若整週幾乎都 LA 或離職,跳過(離職後人不在醫院,不該要求 OFF)
+                if la_count + term_count >= len(days) - 1:
                     continue
                 # 完整週(通常 7 天)必須至少 2 天 REST(OFF/半)
                 # 週期首尾週(5-6 天)寬鬆:>=1 天 REST(H5 仍在)
