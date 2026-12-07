@@ -39,20 +39,22 @@ def _diff_top_level(before: dict, after: dict) -> list[dict]:
 def _write_rule_log(operator_uid: str, operator_role: str, changes: list[dict]) -> None:
     """規則變更紀錄:寫一筆 shift_logs(action=rule_change,含 detail.changes)。
 
-    Bug #7 修法:原本 nurse_uid=None 撞 NOT NULL constraint → insert 失敗 → try/except pass 吞掉
-    → 所有懲罰值/排班規則調整的操作紀錄全漏。改成以 operator_uid 當 nurse_uid 過 NOT NULL,
-    並額外印 log 避免再被靜默吞。前端在 action==rule_change 時用 '系統' 顯示,不會露出 operator_uid。
+    Bug #7 修法:原本 nurse_uid=None 和 date=None 都撞 NOT NULL → insert 失敗 → try/except pass 吞掉
+    → 所有懲罰值/排班規則調整的操作紀錄全漏。改成以 operator_uid 當 nurse_uid、今日當 date,
+    並額外印 log 避免再被靜默吞。前端在 action==rule_change 時用 '系統' 顯示,不會露出此處欄位。
     """
     if not changes:
         return
     if not operator_uid:
         print("[RULE_LOG] 跳過:operator_uid 空,無法過 shift_logs.nurse_uid NOT NULL", flush=True)
         return
+    _today = datetime.utcnow().date().isoformat()
     try:
         supabase.table("shift_logs").insert({
             # 以 operator_uid 當 nurse_uid 過 NOT NULL(前端 action==rule_change 時顯示「系統」而非此 uid)
+            # 以今日當 date 過 NOT NULL(前端 action==rule_change 時不顯示 date 欄,或顯示「系統」)
             "nurse_uid": operator_uid,
-            "date": None,
+            "date": _today,
             "changed_by": operator_uid,
             "operator_uid": operator_uid,
             "operator_role": operator_role,

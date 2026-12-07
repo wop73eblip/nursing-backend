@@ -23,15 +23,17 @@ def _write_user_log(
     target_uid: Optional[str],
     detail: Optional[dict] = None,
 ) -> None:
-    """Bug #7 修法:原本若 target_uid 為 None 會撞 NOT NULL,fallback 用 operator_uid;並把 exception 印出不再靜默。"""
+    """Bug #7 修法:nurse_uid 與 date 都是 NOT NULL,fallback 用 operator_uid + today,並把 exception 印出不再靜默。"""
     _uid = target_uid or operator_uid
     if not _uid:
         print(f"[USER_LOG] 跳過:target_uid 與 operator_uid 都空,無法寫 shift_logs ({action})", flush=True)
         return
+    from datetime import datetime as _dt
+    _today = _dt.utcnow().date().isoformat()
     try:
         supabase.table("shift_logs").insert({
             "nurse_uid": _uid,
-            "date": None,
+            "date": _today,
             "changed_by": operator_uid,
             "operator_uid": operator_uid,
             "operator_role": operator_role,
