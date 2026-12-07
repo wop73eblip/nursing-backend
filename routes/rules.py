@@ -213,5 +213,7 @@ def save_rules(
         "counts": {
             "shift_restrictions": len(final_data.get("shift_restrictions") or []),
             "forbidden_pairs": len(final_data.get("forbidden_pairs") or []),
+            "forbidden_date_pairs": len(final_data.get("forbidden_date_pairs") or []),
         },
+        "log_written": len(_changes),   # Bug #7 診斷:新 code 回傳有幾條 change 被寫入 log
     }
