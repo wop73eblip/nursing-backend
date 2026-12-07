@@ -23,20 +23,23 @@ def _write_user_log(
     target_uid: Optional[str],
     detail: Optional[dict] = None,
 ) -> None:
+    """Bug #7 修法:原本若 target_uid 為 None 會撞 NOT NULL,fallback 用 operator_uid;並把 exception 印出不再靜默。"""
+    _uid = target_uid or operator_uid
+    if not _uid:
+        print(f"[USER_LOG] 跳過:target_uid 與 operator_uid 都空,無法寫 shift_logs ({action})", flush=True)
+        return
     try:
         supabase.table("shift_logs").insert({
-            "nurse_uid": target_uid,
+            "nurse_uid": _uid,
             "date": None,
-            "before_shift": None,
-            "shift": None,
             "changed_by": operator_uid,
             "operator_uid": operator_uid,
             "operator_role": operator_role,
             "action": action,
             "detail": detail or {},
         }).execute()
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[USER_LOG] shift_logs insert 失敗 action={action}: {e}", flush=True)
 
 
 class UserCreate(BaseModel):

@@ -856,6 +856,52 @@ def generate_schedule(
         if _forbidden_pairs_list and _fp_applied == 0:
             _extra_rules_diag.append(f"⚠ 王不見王讀到 {len(_forbidden_pairs_list)} 條但 0 條套用成功(檢查 nurse_uid 是否正確)")
 
+    # ── Feature #5 日期版王不見王(forbidden_date_pairs):兩組日期的 OFF 總和 ≤ 兩組相加/2
+    # 格式:[{dates_a: ["2026-12-24","2026-12-25"], dates_b: ["2026-12-31","2027-01-01"],
+    #        nurse_uids?: [uid...], label?: "過年禁雙"}]
+    # 作用:單人在 A 組與 B 組內的 OFF 總數 ≤ floor((|A|+|B|)/2)
+    #       nurse_uids 為空或缺省 → 套在全體(含新人)。LEAVE_ADJUST(V/員/喪) 等應休不算,只算 b[m][t][3]=OFF/半
+    # 離職者:任一組日期在離職後,該天視為 OFF 必算入,維持公平性
+    _forbidden_date_pairs_list = rules.get("forbidden_date_pairs", []) or []
+    print(f"[FORBIDDEN_DATE_PAIRS] 讀到 {len(_forbidden_date_pairs_list)} 條", flush=True)
+    if _forbidden_date_pairs_list and "forbidden_date_pairs" not in DEBUG_SKIP:
+        _date_to_t = {_d: _t for _t, _d in enumerate(cycle_dates)}
+        _fdp_applied = 0
+        for _fdp in _forbidden_date_pairs_list:
+            _da_raw = _fdp.get("dates_a") or []
+            _db_raw = _fdp.get("dates_b") or []
+            # 只保留在週期內的日期索引
+            _da_t = [_date_to_t[_x] for _x in _da_raw if _x in _date_to_t]
+            _db_t = [_date_to_t[_x] for _x in _db_raw if _x in _date_to_t]
+            if not _da_t or not _db_t:
+                print(f"  [SKIP] 空組或兩組無效日期:A={_da_raw} B={_db_raw}", flush=True)
+                continue
+            _cap = (len(_da_t) + len(_db_t)) // 2  # floor((|A|+|B|)/2)
+            _target_uids = _fdp.get("nurse_uids") or []
+            _label = _fdp.get("label") or f"日期版王不見王({len(_da_t)}+{len(_db_t)}→上限{_cap})"
+            # 套在哪些 m:若 target_uids 空 → 全體(含新人、離職者);否則只套名單人
+            if _target_uids:
+                _target_uid_set = set(_target_uids)
+                _target_m = [_mm for _mm in range(M) if nurses[_mm].get("uid") in _target_uid_set]
+                _scope_str = f"{len(_target_m)} 位指定護理師"
+            else:
+                _target_m = list(range(M))
+                _scope_str = f"全體 {M} 人"
+            if not _target_m:
+                print(f"  [SKIP] {_label}:套用對象為空", flush=True)
+                continue
+            # 加硬約束:sum(OFF on A+B) ≤ cap(用軟 + assume_reg,讓無解時能診斷)
+            for _mm in _target_m:
+                _off_sum_terms = [b[_mm][_t][3] for _t in (_da_t + _db_t)]
+                _a_fdp = model.new_bool_var(f"a_fdp_{_fdp_applied}_{_mm}")
+                model.add(sum(_off_sum_terms) <= _cap).only_enforce_if(_a_fdp)
+                _nname = nurses[_mm].get("name") or nurses[_mm].get("uid")
+                assume_reg.append((_a_fdp, f"{_label} — {_nname}(A+B OFF ≤ {_cap})"))
+            _fdp_applied += 1
+            _extra_rules_diag.append(f"🗓 日期版王不見王已套用:{_label},套用 {_scope_str}")
+            print(f"  [APPLY_FDP] {_label} A={_da_raw} B={_db_raw} cap={_cap} scope={_scope_str}", flush=True)
+        print(f"[FORBIDDEN_DATE_PAIRS] 套用 {_fdp_applied}/{len(_forbidden_date_pairs_list)} 條", flush=True)
+
     # ── 班別限制(shift_restrictions):某護理師某段日期若排上班只能是指定 work 班
     # 休假類(OFF/V/員/喪…)不受限;預填已鎖的格直接跳過(不覆蓋預填)
     # per-cell 班別限制表:SA polish 要讀這個,否則會把限制排好的 D 換成 attr 允許但限制禁的 E

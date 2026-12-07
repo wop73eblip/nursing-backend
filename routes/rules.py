@@ -37,22 +37,30 @@ def _diff_top_level(before: dict, after: dict) -> list[dict]:
 
 
 def _write_rule_log(operator_uid: str, operator_role: str, changes: list[dict]) -> None:
+    """規則變更紀錄:寫一筆 shift_logs(action=rule_change,含 detail.changes)。
+
+    Bug #7 修法:原本 nurse_uid=None 撞 NOT NULL constraint → insert 失敗 → try/except pass 吞掉
+    → 所有懲罰值/排班規則調整的操作紀錄全漏。改成以 operator_uid 當 nurse_uid 過 NOT NULL,
+    並額外印 log 避免再被靜默吞。前端在 action==rule_change 時用 '系統' 顯示,不會露出 operator_uid。
+    """
     if not changes:
+        return
+    if not operator_uid:
+        print("[RULE_LOG] 跳過:operator_uid 空,無法過 shift_logs.nurse_uid NOT NULL", flush=True)
         return
     try:
         supabase.table("shift_logs").insert({
-            "nurse_uid": None,
+            # 以 operator_uid 當 nurse_uid 過 NOT NULL(前端 action==rule_change 時顯示「系統」而非此 uid)
+            "nurse_uid": operator_uid,
             "date": None,
-            "before_shift": None,
-            "shift": None,
             "changed_by": operator_uid,
             "operator_uid": operator_uid,
             "operator_role": operator_role,
             "action": "rule_change",
             "detail": {"changes": changes},
         }).execute()
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[RULE_LOG] shift_logs insert 失敗:{e}", flush=True)
 
 
 class RulesUpdate(BaseModel):
