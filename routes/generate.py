@@ -383,7 +383,7 @@ def generate_schedule(
     # 優化 #11:預填已鎖格的 (m, t) → si 查詢(0=D, 1=E, 2=N, 3=OFF),供 mentor_diff 常數化
     locked_shift_idx: dict[int, dict[int, int]] = {}
     # 全職每週標準休超過 2 天的懲罰（一例一休真正意思：正常週剛好 2 天、不多給）
-    WEEKLY_OFF_OVER_PENALTY = pen("WEEKLY_OFF_OVER_PENALTY", 500)
+    WEEKLY_OFF_OVER_PENALTY = pen("WEEKLY_OFF_OVER_PENALTY", 700)
 
     for m in range(M):
         nurse = nurses[m]
@@ -551,13 +551,16 @@ def generate_schedule(
         # 全職過休比半職貴 → 讓 solver 優先把多餘 OFF 分給半職(填滿他們 quota),而非全職
         over_off = model.new_int_var(0, n, f"over_off_{m}")
         model.add(sum(free_off) <= off_upper + over_off)
-        _over_off_pen = pen("OVER_OFF_PENALTY_HALF", 500) if is_ht else pen("OVER_OFF_PENALTY_FULL", 1500)
+        _over_off_pen = pen("OVER_OFF_PENALTY_HALF", 300) if is_ht else pen("OVER_OFF_PENALTY_FULL", 1500)
         # 多餘 OFF 優先分配:本期想多放假的人,把罰值大幅下調 → solver 優先把多餘 OFF 塞給他
         # 注意:週 OFF 凸罰(WEEKLY_OFF_OVER_PENALTY)在同人塞多天時會快速累積,
         # 單降 over_off 不夠,下方(每週凸罰迴圈)也會對名單人打折 → 雙管齊下
         _in_extra_off_list = nurse.get("uid") in _extra_off_uids
         if _in_extra_off_list:
-            _over_off_pen = max(10, _over_off_pen // 20)   # 1500→75、500→25
+            # Bug 3 修正(2026-12):smooth/fair 版本因 SWITCH_MULT/FAIR_MULT 加倍其他 penalty,
+            # 原 // 20 折扣讓 ★名單人 OVER_OFF 仍會輸給其他 penalty → 多拿 OFF 功能無感。
+            # 改 // 100 大幅壓低折扣後值,讓 solver 更積極把多餘 OFF 分給 ★。
+            _over_off_pen = max(5, _over_off_pen // 100)   # 1500→15、500→5(原 75/25)
         penalties.append(over_off * _over_off_pen)
         over_off_vars.append((m, over_off))
 
@@ -644,8 +647,8 @@ def generate_schedule(
                     #   off_days=8 、週數=4 → 期望 2、門檻從 2 起算(同舊行為)
                     #   off_days=10、週數=4 → 期望 2.5、門檻從 3 起算(週 3 OFF 不罰、週 4 才罰)
                     #   off_days=13、週數=4 → 期望 3.25、門檻從 4 起算(週 4 OFF 不罰)
-                    # 名單人(多餘OFF分配):凸罰也打 1/5 → 讓他能連續多拿 OFF 不被週凸罰擋回去
-                    _wk_pen = max(50, WEEKLY_OFF_OVER_PENALTY // 5) if _in_extra_off_list else WEEKLY_OFF_OVER_PENALTY
+                    # 名單人(多餘OFF分配):凸罰也打 1/20(Bug 3 修正:原 1/5 在 smooth/fair 仍不夠)
+                    _wk_pen = max(20, WEEKLY_OFF_OVER_PENALTY // 20) if _in_extra_off_list else WEEKLY_OFF_OVER_PENALTY
                     _num_weeks = max(1, len(weeks))
                     _th_base = max(2, math.ceil(off_days / _num_weeks))
                     for _th_offset in range(3):
@@ -743,7 +746,7 @@ def generate_schedule(
                 assume_reg.append((_a_2off, f"每週期至少一次連續 2 天 OFF — {nurse_name}"))
                 # 額外獎勵:每多一次連續 2 天 OFF 獎勵 -TWO_OFF_EXTRA_REWARD
                 # (重疊計:OFF-OFF-OFF 算 2 對,鼓勵 OFF 塊狀化)
-                _extra_2off_reward = pen("TWO_OFF_EXTRA_REWARD", 500)
+                _extra_2off_reward = pen("TWO_OFF_EXTRA_REWARD", 350)
                 if _extra_2off_reward > 0:
                     _extra_2off = model.new_int_var(0, len(_2off_pair_vars), f"extra_2off_{m}")
                     model.add(_extra_2off >= sum(_2off_pair_vars) - 1)
@@ -812,6 +815,48 @@ def generate_schedule(
 
         leave_adjust_per_m[m] = leave_adjust_days_m
 
+    # ── Bug 5 修正(2026-12): Symmetry breaking。同屬性且無預填/mentor/離職差異的護理師
+    # 在模型中完全可互換,solver 會枚舉 N! 對稱解浪費時間。對每群加 sum-based 排序:
+    #   sum(x[a]) <= sum(x[b]) for a < b in same group
+    # x[m][t] ∈ {0..3} (D/E/N/OFF),sum 代表「OFF 天數 + 班型加權」。這條件打破完全對稱排列。
+    # 嚴格排除條件:任一方有 locked 格、mentor_uid、離職、或 history 不同 → 不加
+    # (有這些差異表示兩人實際上不對稱,硬加排序可能壓成 INFEASIBLE)
+    # 可用 env SKIP_SYMMETRY_BREAK=1 關閉
+    if "symmetry" not in DEBUG_SKIP and not os.getenv("SKIP_SYMMETRY_BREAK"):
+        from collections import defaultdict as _dd_sym
+        _sym_groups = _dd_sym(list)
+        for _m in range(M):
+            _uid = nurses[_m].get("uid")
+            # 離職者跳過(dep_info 讓他們參數不同)
+            if _uid in dep_info:
+                continue
+            # 有預填鎖定 → 不對稱,跳過
+            if _m in locked_shift_idx and len(locked_shift_idx[_m]) > 0:
+                continue
+            # 固定班(FIXED_SHIFT_MAP[attr] 不為 None)跳過:fix penalty 綁特定班 已非對稱
+            _attr_m = nurses[_m].get("attr") or "輪班DEN"
+            if FIXED_SHIFT_MAP.get(_attr_m) is not None:
+                continue
+            _key = (
+                _attr_m,
+                bool(nurses[_m].get("halftime", False)),
+                nurses[_m].get("level") or "member",
+                nurses[_m].get("mentor_uid"),
+                tuple(hist_si[_m]),
+            )
+            _sym_groups[_key].append(_m)
+        _sym_broken = 0
+        for _grp in _sym_groups.values():
+            if len(_grp) < 2:
+                continue
+            _grp_sorted = sorted(_grp)
+            for _a, _b in zip(_grp_sorted, _grp_sorted[1:]):
+                # sum(x[a][t]) <= sum(x[b][t]):打破完全對稱排列(弱排序)
+                model.add(sum(x[_a][_t] for _t in range(n)) <= sum(x[_b][_t] for _t in range(n)))
+                _sym_broken += 1
+        if _sym_broken > 0:
+            print(f"[SYMMETRY] 加 {_sym_broken} 條 sum-based 排序約束,打破同屬性護理師互換對稱")
+
     # ── 王不見王(forbidden_pairs):兩位護理師不能同一天同一班(或同一天)
     print(f"[FORBIDDEN_PAIRS] 讀到 {len(_forbidden_pairs_list)} 條", flush=True)
     if _forbidden_pairs_list and "forbidden_pairs" not in DEBUG_SKIP:
@@ -856,7 +901,7 @@ def generate_schedule(
         if _forbidden_pairs_list and _fp_applied == 0:
             _extra_rules_diag.append(f"⚠ 王不見王讀到 {len(_forbidden_pairs_list)} 條但 0 條套用成功(檢查 nurse_uid 是否正確)")
 
-    # ── Feature #5 日期版王不見王(forbidden_date_pairs):兩組日期的 OFF 總和 ≤ 兩組相加/2
+    # ── Feature #5 日期互斥(forbidden_date_pairs):兩組日期的 OFF 總和 ≤ 兩組相加/2
     # 格式:[{dates_a: ["2026-12-24","2026-12-25"], dates_b: ["2026-12-31","2027-01-01"],
     #        nurse_uids?: [uid...], label?: "過年禁雙"}]
     # 作用:單人在 A 組與 B 組內的 OFF 總數 ≤ floor((|A|+|B|)/2)
@@ -878,7 +923,7 @@ def generate_schedule(
                 continue
             _cap = (len(_da_t) + len(_db_t)) // 2  # floor((|A|+|B|)/2)
             _target_uids = _fdp.get("nurse_uids") or []
-            _label = _fdp.get("label") or f"日期版王不見王({len(_da_t)}+{len(_db_t)}→上限{_cap})"
+            _label = _fdp.get("label") or f"日期互斥({len(_da_t)}+{len(_db_t)}→上限{_cap})"
             # 套在哪些 m:若 target_uids 空 → 全體(含新人、離職者);否則只套名單人
             if _target_uids:
                 _target_uid_set = set(_target_uids)
@@ -898,7 +943,7 @@ def generate_schedule(
                 _nname = nurses[_mm].get("name") or nurses[_mm].get("uid")
                 assume_reg.append((_a_fdp, f"{_label} — {_nname}(A+B OFF ≤ {_cap})"))
             _fdp_applied += 1
-            _extra_rules_diag.append(f"🗓 日期版王不見王已套用:{_label},套用 {_scope_str}")
+            _extra_rules_diag.append(f"🗓 日期互斥已套用:{_label},套用 {_scope_str}")
             print(f"  [APPLY_FDP] {_label} A={_da_raw} B={_db_raw} cap={_cap} scope={_scope_str}", flush=True)
         print(f"[FORBIDDEN_DATE_PAIRS] 套用 {_fdp_applied}/{len(_forbidden_date_pairs_list)} 條", flush=True)
 
@@ -1004,14 +1049,13 @@ def generate_schedule(
                 assume_reg.append((_a_s1, f"{_snames_diag[si]}需恰好{req}人（不含行政班）— {cycle_dates[t]}"))
 
     # ── 軟規則：順班目標 + 固定班偏離懲罰 + leader/second 出勤偏好
-    FIX_PENALTY = pen("FIX_PENALTY", 500)
+    FIX_PENALTY = pen("FIX_PENALTY", 1200)
     # 固定班最多允許偏離的格數（硬上限），由「允許固定班偏離」規則控制：
     #   勾選(allow_fixed_deviation=True)＝最多偏離 2 格；未勾＝0（固定班完全不可偏離）。
     # fair（公平優先版）一律嚴格 0（固定D只排D）；逃生閥 FAIR_FIX_DEV 可放寬 fair。
     _allow_fixed_dev = bool(scheduling.get("allow_fixed_deviation", True))
     FIX_MAX_DEVIATION = int(os.getenv("FAIR_FIX_DEV", "0")) if profile == "fair" else (2 if _allow_fixed_dev else 0)
-    # leader/second 軟懲罰（先佔位，懲罰值後加入）
-    leader_miss_vars: list[tuple[object, int]] = []   # (bool_var, penalty)
+    # S11/S12 leader/second 需求已改硬規則(line ~1025, 1033);軟罰版已移除(2026-12)。
     for t in range(n):
         for si in range(3):
             req = [day_d[t], day_e[t], day_n[t]][si]
@@ -1079,24 +1123,27 @@ def generate_schedule(
     # 離職者排除:他們 slack=0 固定,不應參與公平性比較
     _non_term_slack_vars = [(m_i, sv, p) for (m_i, sv, p) in off_slack_vars
                             if nurses[m_i].get("uid") not in dep_info]
+    # Bug 7 修正(2026-12):_sk_ub=0 時 _max_sk/_min_sk domain=[0,0],SKILL_SPREAD_PENALTY 乘 0 永遠 0,
+    # 使用者在 UI 調此 penalty 感覺無效。加 guard:只有啟用 SLACK_MAX_PER_NURSE 才建變數 + penalty。
     if _non_term_slack_vars:
         _sk_ub = max(0, pen("SLACK_MAX_PER_NURSE", 0))
-        _max_sk = model.new_int_var(0, _sk_ub, "max_off_slack")
-        _min_sk = model.new_int_var(0, _sk_ub, "min_off_slack")
-        for _, sv, _ in _non_term_slack_vars:
-            model.add(_max_sk >= sv)
-            model.add(_min_sk <= sv)
-        # 優化 #20:_sk_spread 原為別名 int_var,改用線性表達式(省 1 int_var + 1 等式)
-        _SK_SPREAD_BASE = pen("SKILL_SPREAD_PENALTY", 400)
-        penalties.append((_max_sk - _min_sk) * int(_SK_SPREAD_BASE * FAIR_MULT))
-        # 方案 C:實驗性硬約束 slack 差 ≤ N(default 0=關;1=強制大家 slack 最多差 1 天)
-        # 離職者已排除在集合外
-        _slack_hard_cap = pen("SLACK_SPREAD_HARD_CAP", 0)
-        if _slack_hard_cap > 0:
-            _a_sk_hard = model.new_bool_var("a_slack_spread_hard")
-            model.add(_max_sk - _min_sk <= _slack_hard_cap).only_enforce_if(_a_sk_hard)
-            assume_reg.append((_a_sk_hard, f"slack 差 ≤ {_slack_hard_cap}(SLACK_SPREAD_HARD_CAP)"))
-            print(f"[SLACK-HARD] 硬約束啟用(排除 {len(dep_info)} 位離職者):max_slack - min_slack ≤ {_slack_hard_cap}")
+        if _sk_ub > 0:
+            _max_sk = model.new_int_var(0, _sk_ub, "max_off_slack")
+            _min_sk = model.new_int_var(0, _sk_ub, "min_off_slack")
+            for _, sv, _ in _non_term_slack_vars:
+                model.add(_max_sk >= sv)
+                model.add(_min_sk <= sv)
+            # 優化 #20:_sk_spread 原為別名 int_var,改用線性表達式(省 1 int_var + 1 等式)
+            _SK_SPREAD_BASE = pen("SKILL_SPREAD_PENALTY", 400)
+            penalties.append((_max_sk - _min_sk) * int(_SK_SPREAD_BASE * FAIR_MULT))
+            # 方案 C:實驗性硬約束 slack 差 ≤ N(default 0=關;1=強制大家 slack 最多差 1 天)
+            # 離職者已排除在集合外
+            _slack_hard_cap = pen("SLACK_SPREAD_HARD_CAP", 0)
+            if _slack_hard_cap > 0:
+                _a_sk_hard = model.new_bool_var("a_slack_spread_hard")
+                model.add(_max_sk - _min_sk <= _slack_hard_cap).only_enforce_if(_a_sk_hard)
+                assume_reg.append((_a_sk_hard, f"slack 差 ≤ {_slack_hard_cap}(SLACK_SPREAD_HARD_CAP)"))
+                print(f"[SLACK-HARD] 硬約束啟用(排除 {len(dep_info)} 位離職者):max_slack - min_slack ≤ {_slack_hard_cap}")
 
     # ── 人力過剩時平均多放:over 差 ≤ N 硬約束(鏡像 SLACK_SPREAD_HARD_CAP)
     # 排除「多餘 OFF 分配」名單人(他們本來就是要多放,不受公平限制)
@@ -1130,10 +1177,6 @@ def generate_schedule(
                     model.add(ov >= _extra_off_min).only_enforce_if(_a_eo)
                     assume_reg.append((_a_eo, f"{_nname} 至少多拿 {_extra_off_min} 天 OFF(多餘OFF名單硬約束)"))
             print(f"[EXTRA-OFF-HARD] 名單人 over_off ≥ {_extra_off_min} 硬約束啟用({len(_extra_off_uids)} 位)")
-
-    # leader/second 軟約束懲罰(注意:loop 變數不能叫 pen,會 shadow 全域 pen() 函式!)
-    for miss_var, _pen_val in leader_miss_vars:
-        penalties.append(miss_var * _pen_val)
 
     # ── 硬規則 H18 應休優先(前端「休假規則」勾選控制,default True)
     _off_priority_enabled = bool(scheduling.get("off_priority", True))
@@ -1351,15 +1394,15 @@ def generate_schedule(
         # 塊狀懲罰/獎勵:短塊(1-2 天)罰、長塊(≥5 天)罰、中塊(3-4 天)獎勵
         # 「塊」= 同種上班班連續天數;遇 OFF/半/V/員/喪/延休/補休/調移 就斷開(已 lock 到 si=3)
         # 半職除外(工作天數少,塊本來就短)
-        # smooth 版本把塊狀規則也乘 SWITCH_MULT(順班 = 少換班 + 塊狀 + 段數集中 是同一概念)
-        # 超短塊(1天) 與 短塊(2天) 分開兩個獨立參數:
-        # - ULTRA_SHORT_BLOCK_PENALTY 預設 3000(比 2 天更痛)
-        # - SHORT_BLOCK_PENALTY 預設 500
-        # 舊 SHORT_BLOCK_PENALTY 保留兼容:若有 ULTRA 就用 ULTRA,否則 fallback SHORT×2
-        _short2_pen = int(pen("SHORT_BLOCK_PENALTY", 800) * SWITCH_MULT)   # 2 天塊
-        _ultra_pen  = int(pen("ULTRA_SHORT_BLOCK_PENALTY", 3000) * SWITCH_MULT)  # 1 天塊
-        _long_pen = int(pen("LONG_BLOCK_PENALTY", 800) * SWITCH_MULT)
-        _mid_reward = int(pen("MID_BLOCK_REWARD", 1500) * SWITCH_MULT)  # 3-4 天塊獎勵(建模時取負)
+        # Bug 1 修正(2026-12):SWITCH_MULT 只乘「反 switch」的 penalty(ULTRA/SHORT)。
+        # LONG_BLOCK 和 MID_REWARD 不乘:
+        #   - LONG × 2 會逼 solver 把長塊切開 → 反而更多 switch(與順班目標衝突)
+        #   - MID_REWARD × 2 會誘 solver 多切成 3-4 天塊 → 也會製造更多 switch
+        # 保留 ULTRA/SHORT × SWITCH_MULT 是因為避免 1-2 天塊和「順班」目標一致。
+        _short2_pen = int(pen("SHORT_BLOCK_PENALTY", 800) * SWITCH_MULT)   # 2 天塊(保留 MULT)
+        _ultra_pen  = int(pen("ULTRA_SHORT_BLOCK_PENALTY", 3000) * SWITCH_MULT)  # 1 天塊(保留 MULT)
+        _long_pen = pen("LONG_BLOCK_PENALTY", 800)                        # 5+天長塊(不乘 MULT)
+        _mid_reward = pen("MID_BLOCK_REWARD", 1500)                       # 3-4 天塊獎勵(不乘 MULT)
         if (_short2_pen > 0 or _ultra_pen > 0 or _long_pen > 0 or _mid_reward > 0) and not is_ht:
             for _s in (0, 1, 2):  # 對 D/E/N 各自算塊
                 for t in range(n):
@@ -1560,7 +1603,7 @@ def generate_schedule(
                         _lbl_dsw = "禁止任何沒休就換" if _dsw_hard_cap == 0 else f"沒休就換次數 ≤ {_dsw_hard_cap}"
                         assume_reg.append((_a_dsw, f"{_lbl_dsw} — {_nurse_name_dsw}"))
                 # 反向班換班額外罰(硬規則已擋未隔 OFF,此為合法反向的軟罰)
-                _rev_pen = int(pen("REVERSE_SWITCH_PENALTY", 500) * SWITCH_MULT)
+                _rev_pen = int(pen("REVERSE_SWITCH_PENALTY", 450) * SWITCH_MULT)
                 if _rev_pen > 0 and reverse_sw_vars:
                     penalties.append(sum(reverse_sw_vars) * _rev_pen)
                 # [TEST] 每人換班次數硬上限(env SW_MAX_PER_NURSE_DEN / SW_MAX_PER_NURSE_2 啟用)
@@ -2655,16 +2698,17 @@ def generate_schedule(
     _name_of = {nz["uid"]: nz.get("name") or nz["uid"] for nz in nurses}
     # 每人 pq(person_quality)= 該人所有軟 penalty 加總,只計全職
     # 對齊 solver:除 ISO 外全部乘 SWITCH_MULT(smooth 版加乘)
+    # Bug 1 修正:對齊 model,LONG/MID 不乘 SWITCH_MULT。SEG 保留乘(減段數 = 更順)
     _pq_pens = {
         "SEG": int(pen("SEGMENT_PENALTY", 5000) * SWITCH_MULT),
         "ULTRA": int(pen("ULTRA_SHORT_BLOCK_PENALTY", 3000) * SWITCH_MULT),
         "SHORT": int(pen("SHORT_BLOCK_PENALTY", 800) * SWITCH_MULT),
-        "MID": int(pen("MID_BLOCK_REWARD", 1500) * SWITCH_MULT),
-        "LONG": int(pen("LONG_BLOCK_PENALTY", 800) * SWITCH_MULT),
-        "ISO": pen("ISOLATED_WORK_PENALTY", 750),   # solver 沒乘 SWITCH_MULT
+        "MID": pen("MID_BLOCK_REWARD", 1500),           # 不乘 MULT(對齊 model)
+        "LONG": pen("LONG_BLOCK_PENALTY", 800),         # 不乘 MULT(對齊 model)
+        "ISO": pen("ISOLATED_WORK_PENALTY", 750),
         "EXCESS": int(pen("EXCESS_SWITCH_PENALTY", 1500) * SWITCH_MULT),
-        "DIRECT": int(pen("DIRECT_SWITCH_PENALTY", 500) * SWITCH_MULT),
-        "REV": int(pen("REVERSE_SWITCH_PENALTY", 500) * SWITCH_MULT),
+        "DIRECT": int(pen("DIRECT_SWITCH_PENALTY", 1000) * SWITCH_MULT),
+        "REV": int(pen("REVERSE_SWITCH_PENALTY", 450) * SWITCH_MULT),
     }
     person_quality: dict = {}
     metric_switches = 0   # 總換班（保留供參考）
