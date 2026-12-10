@@ -563,7 +563,10 @@ def generate_schedule(
             # 新設計:主動獎勵 — ★ 每多 1 天 OFF 給 -EXTRA_OFF_REWARD 分,上限 MAX_EXTRA_OFF_REWARD 天。
             #        Solver 會主動找「值得多給」的空間(獎勵需 > switch cost 才有效)。
             _MAX_EXTRA_OFF_REWARD = 2  # 每人最多獎勵 2 天多休
-            _EXTRA_OFF_REWARD = pen("EXTRA_OFF_REWARD", 3000)  # >DIRECT_SWITCH(1000*MULT)
+            # Bug 3 二次修正(2026-12):3000 剛好打平 ULTRA_SHORT_BLOCK_PENALTY(3000),
+            # 加上 SHORT_BLOCK/REVERSE_SWITCH 可能連鎖 → 淨效益 ~0,solver 不給。
+            # 拉到 10000:遠超過單一 OFF 可能觸發的所有連鎖 penalty(最壞 ~5000)。
+            _EXTRA_OFF_REWARD = pen("EXTRA_OFF_REWARD", 10000)
             _extra_rewarded = model.new_int_var(0, _MAX_EXTRA_OFF_REWARD, f"extra_off_reward_{m}")
             model.add(_extra_rewarded <= over_off)
             penalties.append(_extra_rewarded * (-_EXTRA_OFF_REWARD))
