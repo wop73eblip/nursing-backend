@@ -557,10 +557,18 @@ def generate_schedule(
         # 單降 over_off 不夠,下方(每週凸罰迴圈)也會對名單人打折 → 雙管齊下
         _in_extra_off_list = nurse.get("uid") in _extra_off_uids
         if _in_extra_off_list:
-            # Bug 3 修正(2026-12):smooth/fair 版本因 SWITCH_MULT/FAIR_MULT 加倍其他 penalty,
-            # 原 // 20 折扣讓 ★名單人 OVER_OFF 仍會輸給其他 penalty → 多拿 OFF 功能無感。
-            # 改 // 100 大幅壓低折扣後值,讓 solver 更積極把多餘 OFF 分給 ★。
-            _over_off_pen = max(5, _over_off_pen // 100)   # 1500→15、500→5(原 75/25)
+            # Bug 3 方案 A'' (2026-12):「獎勵版」取代「懲罰打折」。
+            # 舊設計:★ 的 OVER_OFF_PENALTY 打折 → 但折扣後仍是「不給就罰」的被動邏輯,
+            #        solver 只覺得「不給也沒差」,看不到「給★多休的誘因」→ 多拿 OFF 無感。
+            # 新設計:主動獎勵 — ★ 每多 1 天 OFF 給 -EXTRA_OFF_REWARD 分,上限 MAX_EXTRA_OFF_REWARD 天。
+            #        Solver 會主動找「值得多給」的空間(獎勵需 > switch cost 才有效)。
+            _MAX_EXTRA_OFF_REWARD = 2  # 每人最多獎勵 2 天多休
+            _EXTRA_OFF_REWARD = pen("EXTRA_OFF_REWARD", 3000)  # >DIRECT_SWITCH(1000*MULT)
+            _extra_rewarded = model.new_int_var(0, _MAX_EXTRA_OFF_REWARD, f"extra_off_reward_{m}")
+            model.add(_extra_rewarded <= over_off)
+            penalties.append(_extra_rewarded * (-_EXTRA_OFF_REWARD))
+            # 超過上限的 over_off(第 3 天+)維持原懲罰但大幅折扣(避免多給 3+ 天失控)
+            _over_off_pen = max(5, _over_off_pen // 100)
         penalties.append(over_off * _over_off_pen)
         over_off_vars.append((m, over_off))
 
