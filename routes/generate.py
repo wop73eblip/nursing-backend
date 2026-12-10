@@ -378,6 +378,8 @@ def generate_schedule(
     prefill_conflicts: list[str] = []  # 預填班別與輪班屬性不符的清單
     # 可放寬硬規則的 assumption 開關（正常求解全設為真；無解時用來找 infeasible core）
     assume_reg: list[tuple[object, str]] = []  # (BoolVar, 人類可讀標籤)
+    # Bug 3 三次修正:保存 ★ 名單人的 (free_off vars, off_days 目標),供「實際多拿 N 天 OFF」硬約束使用
+    _extra_off_data_by_m: dict[int, tuple[list, int]] = {}  # m_i → (free_off list, off_days)
     # 行政班格 (m, t)：這些格視同 D 套用 D 規則，但不佔臨床人力（S1/S11/S12 排除）
     admin_cells: set[tuple[int, int]] = set()
     # 優化 #11:預填已鎖格的 (m, t) → si 查詢(0=D, 1=E, 2=N, 3=OFF),供 mentor_diff 常數化
@@ -540,6 +542,9 @@ def generate_schedule(
 
         # 應休 OFF（排除 LEAVE_ADJUST + 離職者的鎖定 OFF）
         free_off = [b[m][t][3] for t in range(n) if t not in leave_adjust_days_m and t not in terminated_days_m]
+        # Bug 3 三次修正:保存 ★ 名單人的資料,供下方「實際多拿 N 天 OFF」硬約束使用
+        if nurse.get("uid") in _extra_off_uids:
+            _extra_off_data_by_m[m] = (free_off, off_days)
         # 軟規則 E：人力不足時允許縮減應休天數（off_slack，最多 -2 天;離職者 =0）
         off_slack = model.new_int_var(0, _slack_max, f"off_slack_{m}")
         # 半職使用 slack 罰更重(讓 solver 優先填滿半職 quota,而非用 slack)
@@ -557,20 +562,10 @@ def generate_schedule(
         # 單降 over_off 不夠,下方(每週凸罰迴圈)也會對名單人打折 → 雙管齊下
         _in_extra_off_list = nurse.get("uid") in _extra_off_uids
         if _in_extra_off_list:
-            # Bug 3 方案 A'' (2026-12):「獎勵版」取代「懲罰打折」。
-            # 舊設計:★ 的 OVER_OFF_PENALTY 打折 → 但折扣後仍是「不給就罰」的被動邏輯,
-            #        solver 只覺得「不給也沒差」,看不到「給★多休的誘因」→ 多拿 OFF 無感。
-            # 新設計:主動獎勵 — ★ 每多 1 天 OFF 給 -EXTRA_OFF_REWARD 分,上限 MAX_EXTRA_OFF_REWARD 天。
-            #        Solver 會主動找「值得多給」的空間(獎勵需 > switch cost 才有效)。
-            _MAX_EXTRA_OFF_REWARD = 2  # 每人最多獎勵 2 天多休
-            # Bug 3 二次修正(2026-12):3000 剛好打平 ULTRA_SHORT_BLOCK_PENALTY(3000),
-            # 加上 SHORT_BLOCK/REVERSE_SWITCH 可能連鎖 → 淨效益 ~0,solver 不給。
-            # 拉到 10000:遠超過單一 OFF 可能觸發的所有連鎖 penalty(最壞 ~5000)。
-            _EXTRA_OFF_REWARD = pen("EXTRA_OFF_REWARD", 10000)
-            _extra_rewarded = model.new_int_var(0, _MAX_EXTRA_OFF_REWARD, f"extra_off_reward_{m}")
-            model.add(_extra_rewarded <= over_off)
-            penalties.append(_extra_rewarded * (-_EXTRA_OFF_REWARD))
-            # 超過上限的 over_off(第 3 天+)維持原懲罰但大幅折扣(避免多給 3+ 天失控)
+            # Bug 3 三次修正(2026-12):改走 free_off 下界硬約束(見下方 EXTRA-OFF-HARD),
+            # 不再用 over_off 作 proxy 的 reward(無效,因 over_off 是上界 slack 變數,
+            # solver 可設 over_off>0 但 free_off 維持 quota → reward 空轉)。
+            # 維持原本的 over_off 懲罰折扣(避免同時卡 weekly OFF 凸罰時失敗)。
             _over_off_pen = max(5, _over_off_pen // 100)
         penalties.append(over_off * _over_off_pen)
         over_off_vars.append((m, over_off))
@@ -1175,19 +1170,25 @@ def generate_schedule(
             assume_reg.append((_a_ov_hard, f"over 差 ≤ {_over_hard_cap}(OVER_SPREAD_HARD_CAP,排除名單人+離職者)"))
             print(f"[OVER-HARD] 硬約束啟用(排除 {len(_extra_off_uids)} 位名單人、{len(dep_info)} 位離職者):max_over - min_over ≤ {_over_hard_cap}")
 
-    # ── 多餘 OFF 名單人「至少多拿 N 天 OFF」硬約束(模擬測試)
-    # 繞過 solver 的 cost tradeoff,強制名單人至少 over_off ≥ N
-    # 預設 N=1,若人力真的擠不出來會顯示 INFEASIBLE 原因
-    if over_off_vars and _extra_off_uids:
+    # ── 多餘 OFF 名單人「至少多拿 N 天 OFF」硬約束
+    # Bug 3 三次修正(2026-12):舊版用 `over_off >= N` 作硬約束失效 —
+    #   `free_off <= off_upper + over_off` 是上界,solver 可設 over_off=1 但 free_off=10
+    #   (slack 變數滿足下限,實際 OFF 天數仍是 quota) → ★ 根本沒多拿假。
+    # 改成:直接對 free_off 加下界 `sum(free_off) >= off_days + N`,強綁實際 OFF 天數。
+    # 保留 assume_reg 機制:人力真擠不出來時 solver 可釋放此約束並顯示 INFEASIBLE core。
+    if _extra_off_data_by_m and _extra_off_uids:
         _extra_off_min = pen("EXTRA_OFF_MIN_DAYS", 1)
         if _extra_off_min > 0:
-            for (m_i, ov) in over_off_vars:
-                if nurses[m_i].get("uid") in _extra_off_uids:
-                    _nname = nurses[m_i].get("name") or nurses[m_i].get("uid")
-                    _a_eo = model.new_bool_var(f"a_extra_off_min_{m_i}")
-                    model.add(ov >= _extra_off_min).only_enforce_if(_a_eo)
-                    assume_reg.append((_a_eo, f"{_nname} 至少多拿 {_extra_off_min} 天 OFF(多餘OFF名單硬約束)"))
-            print(f"[EXTRA-OFF-HARD] 名單人 over_off ≥ {_extra_off_min} 硬約束啟用({len(_extra_off_uids)} 位)")
+            for m_i, (_free_off_m, _off_days_m) in _extra_off_data_by_m.items():
+                if nurses[m_i].get("uid") not in _extra_off_uids:
+                    continue
+                if not _free_off_m:
+                    continue
+                _nname = nurses[m_i].get("name") or nurses[m_i].get("uid")
+                _a_eo = model.new_bool_var(f"a_extra_off_direct_{m_i}")
+                model.add(sum(_free_off_m) >= _off_days_m + _extra_off_min).only_enforce_if(_a_eo)
+                assume_reg.append((_a_eo, f"{_nname} 實際多拿至少 {_extra_off_min} 天 OFF(多餘OFF名單硬約束)"))
+            print(f"[EXTRA-OFF-HARD] 名單人 free_off ≥ off_days+{_extra_off_min} 硬約束啟用({len(_extra_off_uids)} 位)")
 
     # ── 硬規則 H18 應休優先(前端「休假規則」勾選控制,default True)
     _off_priority_enabled = bool(scheduling.get("off_priority", True))
