@@ -1,6 +1,6 @@
 """護理師帳號管理:GET/POST/PATCH/DELETE /users + 密碼變更/重設 + 排序 + 離職處理。"""
 from typing import Optional, List
-from datetime import datetime, date as date_type
+from datetime import datetime, date as date_type, timedelta
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
@@ -77,6 +77,14 @@ class UserPatch(BaseModel):
 
 @router.get("/users")
 def get_users(current_user: dict = Depends(get_current_user)):
+    # 自動清除 30 天前已過期的 level_effective_from(升格日)
+    # - 升格日的用處是「排班週期內某日之後才算 second」,過了一個月那人已穩定當 second 就不需要再帶這個欄位
+    # - 一次 batch update,避免 UI 一直看到過期資料
+    try:
+        _threshold = (date_type.today() - timedelta(days=30)).isoformat()
+        supabase.table("users").update({"level_effective_from": None}).lt("level_effective_from", _threshold).execute()
+    except Exception:
+        pass  # 欄位不存在或其他錯誤,忽略(fallback schema 走下方 except)
     try:
         res = supabase.table("users").select(
             "uid, name, role, level, attr, halftime, admin_staff, is_trainee, mentor_uid, note, sort_order, created_at, terminated_at, level_effective_from"
