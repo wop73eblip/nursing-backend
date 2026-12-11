@@ -63,6 +63,9 @@ class UserPatch(BaseModel):
     name: Optional[str] = None
     role: Optional[str] = None
     level: Optional[str] = None
+    # level_effective_from:若 level=leader/second 且填日期,在排班週期內該日期前視為 member
+    # 空字串/None = 整個週期生效(舊行為)。資深到職日、升格日專用
+    level_effective_from: Optional[str] = None
     attr: Optional[str] = None
     halftime: Optional[bool] = None
     admin_staff: Optional[bool] = None
@@ -76,7 +79,7 @@ class UserPatch(BaseModel):
 def get_users(current_user: dict = Depends(get_current_user)):
     try:
         res = supabase.table("users").select(
-            "uid, name, role, level, attr, halftime, admin_staff, is_trainee, mentor_uid, note, sort_order, created_at, terminated_at"
+            "uid, name, role, level, attr, halftime, admin_staff, is_trainee, mentor_uid, note, sort_order, created_at, terminated_at, level_effective_from"
         ).order("sort_order").order("created_at").execute()
     except Exception:
         # 老 schema 沒有 terminated_at 時 fallback
@@ -156,6 +159,9 @@ def patch_user(
         raise HTTPException(status_code=403, detail="權限不足")
 
     update_data = body.model_dump(exclude_none=True)
+    # level_effective_from 空字串 → NULL(讓前端可清除日期恢復「整期生效」)
+    if update_data.get("level_effective_from") == "":
+        update_data["level_effective_from"] = None
 
     # 角色變更權限邏輯
     if "role" in update_data:

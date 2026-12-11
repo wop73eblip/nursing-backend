@@ -1039,6 +1039,15 @@ def generate_schedule(
     seconds_en = seniors
     seconds = seniors
 
+    def _level_active_on_day(m: int, t: int) -> bool:
+        """nurse m 的 level 在 day t 是否已生效。
+        users.level_effective_from = None/空 → 整期生效(等同舊行為);
+        users.level_effective_from = "YYYY-MM-DD" → cycle_dates[t] >= 該日期才算 leader/second,之前視為 member。"""
+        eff = nurses[m].get("level_effective_from")
+        if not eff:
+            return True
+        return cycle_dates[t] >= eff
+
     SHIFT_ALLOWED_MAP = {
         "固定D": ["D"], "固定E": ["E"], "固定N": ["N"],
         "輪班DE": ["D", "E"], "輪班EN": ["E", "N"], "輪班DN": ["D", "N"], "輪班DEN": ["D", "E", "N"],
@@ -1088,14 +1097,15 @@ def generate_schedule(
             if req == 0:
                 continue  # 需求為 0，跳過
             # S11 每班每日至少 1 位 leader（硬規則）；排除行政班（行政班 leader 不算臨床帶班）
-            cl = _capable_leaders[si]
+            # level_effective_from 未到的人該天不算 leader(例:2/1 才升 second,1/31 之前視為 member)
+            cl = [m for m in _capable_leaders[si] if _level_active_on_day(m, t)]
             if cl:
                 _terms11 = [b[m][t][si] for m in cl if (m, t) not in admin_cells and m not in trainee_set]
                 _a_s11 = model.new_bool_var(f"a_s11_{t}_{si}")
                 model.add(sum(_terms11) >= 1).only_enforce_if(_a_s11)
                 assume_reg.append((_a_s11, f"{_snames_diag[si]}至少1位leader（不含行政班）— {cycle_dates[t]}"))
             # S12 每班每日至少 2 位 leader/second（硬規則，受當班需求上限 min(2, req)）；排除行政班
-            cs = _capable_seconds[si]
+            cs = [m for m in _capable_seconds[si] if _level_active_on_day(m, t)]
             if len(cs) >= 2:
                 target_s = min(2, req)
                 _terms12 = [b[m][t][si] for m in cs if (m, t) not in admin_cells and m not in trainee_set]
