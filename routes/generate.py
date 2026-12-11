@@ -115,6 +115,8 @@ def generate_schedule(
     # 格式:["uid1", "uid2", ...]
     # 作用:這些人的 OVER_OFF_PENALTY 大幅下調 → solver 優先把多餘 OFF 分給他們
     _extra_off_uids: set = set(rules.get("extra_off_this_cycle") or [])
+    # per-uid 想多休天數(問卷填的 N,範圍 1~3);沒條目的人預設走 EXTRA_OFF_MIN_DAYS
+    _extra_off_days_by_uid: dict = dict(rules.get("extra_off_days_by_uid") or {})
     # 診斷訊息:班別限制 / 王不見王 的套用情況,放進生成結果 warnings 讓使用者可見
     _extra_rules_diag: list[str] = []
 
@@ -1180,15 +1182,25 @@ def generate_schedule(
         _extra_off_min = pen("EXTRA_OFF_MIN_DAYS", 1)
         if _extra_off_min > 0:
             for m_i, (_free_off_m, _off_days_m) in _extra_off_data_by_m.items():
-                if nurses[m_i].get("uid") not in _extra_off_uids:
+                _uid_here = nurses[m_i].get("uid")
+                if _uid_here not in _extra_off_uids:
                     continue
+                # per-uid N:問卷填 1~3,沒填的走全域 default EXTRA_OFF_MIN_DAYS
+                _n_days = int(_extra_off_days_by_uid.get(_uid_here, _extra_off_min))
+                _n_days = max(1, min(3, _n_days))  # 強制範圍 1~3
                 if not _free_off_m:
                     continue
                 _nname = nurses[m_i].get("name") or nurses[m_i].get("uid")
                 _a_eo = model.new_bool_var(f"a_extra_off_direct_{m_i}")
-                model.add(sum(_free_off_m) >= _off_days_m + _extra_off_min).only_enforce_if(_a_eo)
-                assume_reg.append((_a_eo, f"{_nname} 實際多拿至少 {_extra_off_min} 天 OFF(多餘OFF名單硬約束)"))
-            print(f"[EXTRA-OFF-HARD] 名單人 free_off ≥ off_days+{_extra_off_min} 硬約束啟用({len(_extra_off_uids)} 位)")
+                model.add(sum(_free_off_m) >= _off_days_m + _n_days).only_enforce_if(_a_eo)
+                assume_reg.append((_a_eo, f"{_nname} 實際多拿至少 {_n_days} 天 OFF(多餘OFF名單硬約束)"))
+            # 診斷:列出每位名單人實際強制的 N(問卷填的)
+            _diag_each = ", ".join(
+                f"{nurses[_mi].get('name') or _uid}={_extra_off_days_by_uid.get(_uid, _extra_off_min)}天"
+                for _mi, _uid in [(_mi2, nurses[_mi2].get("uid")) for _mi2 in _extra_off_data_by_m]
+                if _uid in _extra_off_uids
+            )
+            print(f"[EXTRA-OFF-HARD] 名單人 free_off ≥ off_days+N 硬約束啟用({len(_extra_off_uids)} 位):{_diag_each}")
 
     # ── 硬規則 H18 應休優先(前端「休假規則」勾選控制,default True)
     _off_priority_enabled = bool(scheduling.get("off_priority", True))
@@ -2727,6 +2739,7 @@ def generate_schedule(
     metric_excess = 0     # 多餘換班 = 總換班 − 必要換班數（每人加總）
     metric_isolated = 0
     metric_max_dev = 0
+    metric_blocks = 0     # 工作塊數 = 每人連續同班的段數加總（有工作日時 = sw + 1；越少越順）
     for uid, sched in schedules.items():
         # 離職者:只統計 eff_days 內(切短 sched)
         _dep_m = dep_info.get(uid)
@@ -2737,6 +2750,8 @@ def generate_schedule(
         work_seq = [s for s in _seq if s != 'X']
         sw = sum(1 for a2, b2 in zip(work_seq, work_seq[1:]) if a2 != b2)
         metric_switches += sw
+        if work_seq:
+            metric_blocks += sw + 1   # 連續同班段數 = 切換數 + 1
         _kinds = SHIFT_ALLOWED.get(_attr_of.get(uid, "輪班DEN"), list(_work_set))
         _ntypes = len([c for c in _kinds if c in _work_set])
         metric_excess += max(0, sw - max(0, _ntypes - 1))   # 扣掉必要換班數
@@ -2843,6 +2858,7 @@ def generate_schedule(
             "excess_switches": metric_excess,
             "isolated_days": metric_isolated,
             "max_ratio_dev": metric_max_dev,
+            "blocks": metric_blocks,  # 工作塊數(全組加總):越少越順
             "person_quality": person_quality,   # {name: score} 只含全職;供前端顯示每人分數
             # 優先序:snapshot fallback 用主解值 → diag 救援用 None → 正常用 solver.objective_value
             # bound 用主 solve 保留值(縮小問題的 bound 誤導)
