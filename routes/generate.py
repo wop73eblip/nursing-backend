@@ -154,6 +154,9 @@ def generate_schedule(
     no_reverse   = True   # 反向班禁止：固定硬規則，不可關閉（忽略舊設定值）
     restrict_first_weekend = bool(scheduling.get("restrict_first_weekend", True))
     one_in_seven = bool(scheduling.get("one_in_seven", True))   # 一例一休
+    # H22 不足 8 天休時盡量一例一休:actual_off < 8 時強制每週 OFF ≤ 2,把 shortfall 集中到少數週
+    # 避免 [1,3,2,1] 類散亂 pattern;應休 ≥ 8 的人不受限(包含多餘 OFF 名單)
+    concentrate_shortfall = bool(scheduling.get("concentrate_shortfall", True))
     lock_first_day       = bool(scheduling.get("lock_first_day", True))
     weekly_max_off_auto  = int(scheduling.get("weekly_max_off_auto", 3))   # 自動休連續天數上限
     weekly_max_off_total = int(scheduling.get("weekly_max_off_total", 3))  # 每週應休總上限
@@ -572,6 +575,16 @@ def generate_schedule(
         penalties.append(over_off * _over_off_pen)
         over_off_vars.append((m, over_off))
 
+        # ── H22 不足 8 天休時盡量一例一休:當 sum(free_off) ≤ 7(不含 LA)強制每週 OFF ≤ 2
+        # 全職才套(半職應休本來就少,一例一休主要針對全職);離職者走 dep 專屬規則,跳過。
+        # 多餘 OFF 名單的人:actual_off = 應休 + N ≥ 9,shortfall_m 自動為 0,不觸發(符合「集中多拿」)。
+        _h22_shortfall_m = None
+        if concentrate_shortfall and not is_ht and not _dep and "concentrate_shortfall" not in DEBUG_SKIP:
+            _h22_shortfall_m = model.new_bool_var(f"h22_short_{m}")
+            # sum(free_off) ≤ 7 iff _h22_shortfall_m = 1;≥ 8 iff = 0
+            model.add(sum(free_off) <= 7).only_enforce_if(_h22_shortfall_m)
+            model.add(sum(free_off) >= 8).only_enforce_if(_h22_shortfall_m.Not())
+
         # ── 硬規則 2：反向班禁止（統一時間軸：history 邊界併入同一組約束，不特判第一天）
         # 允許模式：E, OFF, D  /  N, OFF, E  /  N, OFF, OFF, D
         # 禁止模式（直接或插非 OFF 換班）：
@@ -644,6 +657,11 @@ def generate_schedule(
                     _a_s2 = model.new_bool_var(f"a_s2_{m}_{wi}")
                     model.add(week_rest_sum >= 1).only_enforce_if(_a_s2)
                     assume_reg.append((_a_s2, f"每週至少1天休 — {nurse_name} 第{wi+1}週"))
+                # H22 配套:shortfall 存在時,每週 OFF ≤ 2
+                if _h22_shortfall_m is not None:
+                    _a_h22 = model.new_bool_var(f"a_h22_{m}_{wi}")
+                    model.add(week_rest_sum <= 2).only_enforce_if([_a_h22, _h22_shortfall_m])
+                    assume_reg.append((_a_h22, f"不足8天休時每週≤2天OFF — {nurse_name} 第{wi+1}週"))
                 # 每週標準休上限 2（軟規則，僅全職）：一例一休真正意思是「正常週剛好 2 天、不多給」。
                 # 超過 2 的標準 OFF 會被罰 → 每週收斂為剛好 2。多出的休假只應來自特殊假
                 # （V/病/喪等 LEAVE_ADJUST 已排除在 week_rest_sum 外），或國定假日（計入應休總額、
