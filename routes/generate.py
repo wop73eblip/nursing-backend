@@ -430,17 +430,16 @@ def generate_schedule(
                 _partial_days = list(range(_partial_start, _eff))   # eff_days 不含,所以 [start, eff)
                 if _partial_days:
                     model.add(sum(b[m][_t][3] for _t in _partial_days) >= 1)
-            # 離職者最後上班日(= terminated_at 當天):偏好禁 E、禁 N(交接彈性,只允許 D/OFF/LEAVE_ADJUST)
-            # 改為純軟規則(只罰,不硬擋),避免與其他硬規則(離職者 iso_per=0 + rule7 連 OFF 上限)夾擊造成 INFEASIBLE
-            # 典型衝突案例:預填 12/25,12/26 OFF + 12/28+ 鎖 OFF + 離職者 iso_per=0 + rule7 連 OFF 上限 3
-            #   → 12/27 既不能 D(孤立日)也不能 OFF(連 4 OFF);若 N/E 也禁 → 解空間歸零
-            # DEBUG_SKIP_RULES=term_last_day 可關閉此條罰則(用於診斷)
+            # 離職者最後上班日(= terminated_at 當天):硬規則禁 E、禁 N
+            # 只能排 D / OFF / 應休班別(V/公/喪/員) / 調整類班別(LEAVE_ADJUST)
+            # 配套:離職者孤立日上限已放寬到與一般相同(見 ISO_MAX_PER_NURSE),避免夾擊 INFEASIBLE
+            # DEBUG_SKIP_RULES=term_last_day 可關閉此條(用於診斷)
             _t_last = _dep["term_date_idx"]
             if 0 <= _t_last < n and "term_last_day" not in DEBUG_SKIP:
-                _tld_pen = pen("TERM_LAST_DAY_PENALTY", 5000)
-                if _tld_pen > 0:
-                    # 當 _t_last 為 E 或 N 時各罰一次(單日最多罰一次,因 E+N 不能同時為 1)
-                    penalties.append((b[m][_t_last][1] + b[m][_t_last][2]) * _tld_pen)
+                # b[m][t][1]=E, b[m][t][2]=N → 兩者皆 0
+                _a_tld = model.new_bool_var(f"a_tld_{m}")
+                model.add(b[m][_t_last][1] + b[m][_t_last][2] == 0).only_enforce_if(_a_tld)
+                assume_reg.append((_a_tld, f"離職者最後上班日禁 E/N — {nurse_name}"))
 
         for t, d_str in enumerate(cycle_dates):
             key = (uid, d_str)
@@ -1426,15 +1425,11 @@ def generate_schedule(
             penalties.append(iso * _iso_pen_m)
             _all_iso_vars.append(iso)
             _iso_vars_m.append(iso)
-        # 每人孤立日硬上限(H17):全職 default 1,半職 default 2(密度稀,給多 1 個 buffer)
+        # 每人孤立日硬上限(H17):全職 default 2,半職 default 1(密度稀,給 1 個 buffer)
         # -1 = 不限制;0 = 完全禁止(≤0);N>0 = 上限 N
-        # 離職者:原設 0(樣本數少),但會與「最後上班日被預填 OFF 夾擊」情境衝突(典型:預填前兩天 OFF + 終止後鎖 OFF
-        #   → 最後上班日無論 D/N/OFF 都違規)→ 改用 DEP_ISO_MAX_PER_NURSE 預設 1 允許一個孤立日當逃生口
+        # 離職者:沿用一般邏輯(全職 2 / 半職 1),搭配 TERM_LAST_DAY 硬規則禁 E/N
         _is_dep_here = uid in dep_info
-        if _is_dep_here:
-            _iso_per_cap = pen("DEP_ISO_MAX_PER_NURSE", 1)
-        else:
-            _iso_per_cap = pen("ISO_MAX_PER_NURSE_HT", 1) if is_ht else pen("ISO_MAX_PER_NURSE", 2)
+        _iso_per_cap = pen("ISO_MAX_PER_NURSE_HT", 1) if is_ht else pen("ISO_MAX_PER_NURSE", 2)
         # 優化 #16:當孤立日可能出現數 ≤ 上限,約束恆成立 → 跳過避免污染 unsat core
         if _iso_per_cap >= 0 and _iso_vars_m and len(_iso_vars_m) > _iso_per_cap and "iso_per" not in DEBUG_SKIP:
             _a_iso_m = model.new_bool_var(f"a_iso_per_{m}")
