@@ -130,6 +130,5 @@ def login(request: LoginRequest, http_request: Request):
 # 匯出 Excel(/export/preview /export/schedule /export/temp)已挪至 routes/export.py
 
 
-# /schedule/clear-generated + clear-cycle + restore-manual + restore-generated + purge-old
-# 已挪至 routes/shifts.py
+# /schedule/clear-unconfirmed + clear-cycle + clear-generated + purge-old 已挪至 routes/shifts.py
 # /logs endpoints 已挪至 routes/logs.py
