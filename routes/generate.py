@@ -564,7 +564,7 @@ def generate_schedule(
             # Bug 3 三次修正(2026-12):改走 free_off 下界硬約束(見下方 EXTRA-OFF-HARD),
             # 不再用 over_off 作 proxy 的 reward(無效,因 over_off 是上界 slack 變數,
             # solver 可設 over_off>0 但 free_off 維持 quota → reward 空轉)。
-            # 維持原本的 over_off 懲罰折扣(避免同時卡 weekly OFF 凸罰時失敗)。
+            # 維持 over_off 懲罰折扣,鼓勵名單人多拿 OFF。
             _over_off_pen = max(5, _over_off_pen // 100)
         penalties.append(over_off * _over_off_pen)
         over_off_vars.append((m, over_off))
