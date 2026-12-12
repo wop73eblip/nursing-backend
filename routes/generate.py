@@ -1319,7 +1319,7 @@ def generate_schedule(
                 # diff + prev_diff >= -dual_hard - under
                 model.add(diff_expr <=  dual_hard - prev_diff + _dual_over)
                 model.add(diff_expr >= -dual_hard - prev_diff - _dual_under)
-                _h14_pen = pen("H14_SOFT_PENALTY", 1500)
+                _h14_pen = pen("H14_SOFT_PENALTY", 2500)
                 if _h14_pen > 0:
                     penalties.append((_dual_over + _dual_under) * _h14_pen)
 
@@ -1344,7 +1344,7 @@ def generate_schedule(
             _this_work_total = n - la_count   # 本月扣掉 LEAVE_ADJUST 的可上班天數估算(粗略)
             _n_prev_shifts = max(1, len(_prev_shifts_present))
             _n_this_shifts = max(1, len([s for s in _this_allowed_shifts if s in ("D","E","N")]))
-            _h14_pen_c1 = pen("H14_SOFT_PENALTY", 1500)
+            _h14_pen_c1 = pen("H14_SOFT_PENALTY", 2500)
             _si_map = {"D":0, "E":1, "N":2}
             _b_map = {0: _total_d, 1: _total_e, 2: _total_nv}
             if _common_shifts and _h14_pen_c1 > 0:
