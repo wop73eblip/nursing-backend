@@ -2258,12 +2258,7 @@ def generate_schedule(
         if max_consec > 0 and max_consec < 3:
             violations.append(f"連續上班上限（{max_consec}天）過低，難以滿足每日需求")
 
-        # 5. 連休上限
-        max_consec_off_val = scheduling.get("max_consec_off", 3)
-        if max_consec_off_val < 1:
-            violations.append("連續休假上限不可為 0")
-
-        # 5b. 一例一休（硬規則）：每位臨床護理師每週至少 2 天休 → 可排天數上限下降（不含新人）
+        # 5. 一例一休（硬規則）：每位臨床護理師每週至少 2 天休 → 可排天數上限下降（不含新人）
         if one_in_seven:
             num_weeks = max(1, len(weeks))
             max_work_2off = max(0, n - 2 * num_weeks)
