@@ -71,7 +71,8 @@ class RulesUpdate(BaseModel):
 
 @router.get("/rules")
 def get_rules(current_user: dict = Depends(get_current_user)):
-    res = supabase.table("rules").select("*").limit(1).execute()
+    # 只選 data 欄:省 id/key/value/updated_at/created_at 等用不到的欄位,縮小 payload
+    res = supabase.table("rules").select("data").limit(1).execute()
     if res.data:
         return {"rules": res.data[0].get("data") or {}}
     return {"rules": {}}
