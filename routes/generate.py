@@ -389,9 +389,6 @@ def generate_schedule(
     admin_cells: set[tuple[int, int]] = set()
     # 優化 #11:預填已鎖格的 (m, t) → si 查詢(0=D, 1=E, 2=N, 3=OFF),供 mentor_diff 常數化
     locked_shift_idx: dict[int, dict[int, int]] = {}
-    # 全職每週標準休超過 2 天的懲罰（一例一休真正意思：正常週剛好 2 天、不多給）
-    WEEKLY_OFF_OVER_PENALTY = pen("WEEKLY_OFF_OVER_PENALTY", 700)
-
     for m in range(M):
         nurse = nurses[m]
         attr  = nurse.get("attr") or "輪班DEN"
@@ -562,8 +559,6 @@ def generate_schedule(
         model.add(sum(free_off) <= off_upper + over_off)
         _over_off_pen = pen("OVER_OFF_PENALTY_HALF", 300) if is_ht else pen("OVER_OFF_PENALTY_FULL", 1500)
         # 多餘 OFF 優先分配:本期想多放假的人,把罰值大幅下調 → solver 優先把多餘 OFF 塞給他
-        # 注意:週 OFF 凸罰(WEEKLY_OFF_OVER_PENALTY)在同人塞多天時會快速累積,
-        # 單降 over_off 不夠,下方(每週凸罰迴圈)也會對名單人打折 → 雙管齊下
         _in_extra_off_list = nurse.get("uid") in _extra_off_uids
         if _in_extra_off_list:
             # Bug 3 三次修正(2026-12):改走 free_off 下界硬約束(見下方 EXTRA-OFF-HARD),
@@ -661,26 +656,6 @@ def generate_schedule(
                     _a_h22 = model.new_bool_var(f"a_h22_{m}_{wi}")
                     model.add(week_rest_sum <= 2).only_enforce_if([_a_h22, _h22_shortfall_m])
                     assume_reg.append((_a_h22, f"不足8天休時每週≤2天OFF — {nurse_name} 第{wi+1}週"))
-                # 每週標準休上限 2（軟規則，僅全職）：一例一休真正意思是「正常週剛好 2 天、不多給」。
-                # 超過 2 的標準 OFF 會被罰 → 每週收斂為剛好 2。多出的休假只應來自特殊假
-                # （V/病/喪等 LEAVE_ADJUST 已排除在 week_rest_sum 外），或國定假日（計入應休總額、
-                # 可落在任一週，此時該週容許 3 且僅罰最小值）。半職不套用（應休天數較多，另有邏輯）。
-                if not is_ht:
-                    # 凸性懲罰：門檻動態=ceil(off_days / 週數),邊際成本遞增 → 逼每週 OFF 平均分布。
-                    # 固定門檻 2 的舊公式會在高 quota(如 28 天 10 OFF、4 週 → 必然某週 ≥3)時產生
-                    # 「系統性必罰」,讓 solver 無法消除下界,反而扭曲分佈。改成動態門檻:
-                    #   off_days=8 、週數=4 → 期望 2、門檻從 2 起算(同舊行為)
-                    #   off_days=10、週數=4 → 期望 2.5、門檻從 3 起算(週 3 OFF 不罰、週 4 才罰)
-                    #   off_days=13、週數=4 → 期望 3.25、門檻從 4 起算(週 4 OFF 不罰)
-                    # 名單人(多餘OFF分配):凸罰也打 1/20(Bug 3 修正:原 1/5 在 smooth/fair 仍不夠)
-                    _wk_pen = max(20, WEEKLY_OFF_OVER_PENALTY // 20) if _in_extra_off_list else WEEKLY_OFF_OVER_PENALTY
-                    _num_weeks = max(1, len(weeks))
-                    _th_base = max(2, math.ceil(off_days / _num_weeks))
-                    for _th_offset in range(3):
-                        _th = _th_base + _th_offset
-                        _ov = model.new_int_var(0, len(rest_eligible), f"wkov_{m}_{wi}_{_th}")
-                        model.add(_ov >= week_rest_sum - _th)
-                        penalties.append(_ov * _wk_pen)
             # 否則整週鎖滿上班 → 跳過約束（異常偵測會在生成後標示警告）
 
         # ── 離職者 OFF 分布硬上限:每週 OFF <= 2 + bonus_wi,sum(bonus_wi) == holidays_in_service
