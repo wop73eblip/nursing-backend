@@ -69,13 +69,27 @@ class RulesUpdate(BaseModel):
     rules: dict
 
 
+# 護理師/dual 版 /rules 排除掉的大型管理用欄位(payload 可省 ~200KB)
+# - login: 登入頁自訂背景圖 base64,僅登入頁用,護理師版用不到
+# - schedule_backup / manual_backup: 管理員排班備份,護理師版用不到
+# - modules: 首頁模組卡 (含 image base64),/home-config 已另外提供
+NURSE_EXCLUDED_RULES_KEYS = frozenset({
+    "login", "schedule_backup", "manual_backup", "modules",
+})
+
+
 @router.get("/rules")
 def get_rules(current_user: dict = Depends(get_current_user)):
     # 只選 data 欄:省 id/key/value/updated_at/created_at 等用不到的欄位,縮小 payload
     res = supabase.table("rules").select("data").limit(1).execute()
-    if res.data:
-        return {"rules": res.data[0].get("data") or {}}
-    return {"rules": {}}
+    if not res.data:
+        return {"rules": {}}
+    data = res.data[0].get("data") or {}
+    # 護理師/dual 不需要管理員大型資料,排除後 payload ~212KB → ~15KB,首次登入明顯加速
+    role = current_user.get("role", "")
+    if role in ("nurse", "dual"):
+        data = {k: v for k, v in data.items() if k not in NURSE_EXCLUDED_RULES_KEYS}
+    return {"rules": data}
 
 
 class MyExtraOffUpdate(BaseModel):
