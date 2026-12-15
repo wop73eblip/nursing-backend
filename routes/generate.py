@@ -36,6 +36,7 @@ def generate_schedule(
     skip_locks_for: str = "",     # 除錯:逗號分隔 uid,跳過這些護理師的預填(用於 bisection 找兇手)
     skip_cells: str = "",         # 除錯:逗號分隔 uid:date,跳過這些特定格(用於細粒度 bisection)
     two_phase: int = 0,           # 1=兩階段求解(Phase1 找可行解 → Phase2 暖啟動優化),適合硬約束多卡 UNKNOWN 場景
+    multi_seed: int = 0,          # 1=多種子並跑:兩個 seed 同時解(CPU 對半),留 objective 較低者
     body: dict = Body(default={}),   # 可選 body:{"hint_schedules": {uid: {date: shift}}} 供暖啟動
     current_user: dict = Depends(require_roles("admin", "superadmin", "dual")),
 ):
@@ -1876,7 +1877,7 @@ def generate_schedule(
                 _hint_count += 1
         print(f"[HINT] warm-start with {_hint_count} cell hints from previous result")
 
-    def _build_solver(seed=None):
+    def _build_solver(seed=None, workers=None):
         _s = cp_model.CpSolver()
         # 各 profile 可各自設 solve 時間(如 balanced 因走 fallback 較久,default 120s 避免 Railway 300s 超時)
         # 讀取優先序:profile 專屬 key > 通用 MAIN_SOLVE_SECONDS > profile-specific hardcoded default
@@ -1885,7 +1886,7 @@ def generate_schedule(
         _prof_default = 120
         _prof_secs = pen_float(_prof_key, _prof_default)
         _s.parameters.max_time_in_seconds = _prof_secs if _prof_secs > 0 else pen_float("MAIN_SOLVE_SECONDS", 180)
-        _s.parameters.num_workers = pen("MAIN_SOLVE_WORKERS", 4)
+        _s.parameters.num_workers = workers if workers else pen("MAIN_SOLVE_WORKERS", 4)
         _s.parameters.repair_hint = True
         _s.parameters.linearization_level = 2
         # 前端 checkbox「隨機探索」勾選 → CP-SAT 隨機化搜尋(捨棄智慧啟發式,適合都卡住時)
@@ -1967,14 +1968,44 @@ def generate_schedule(
         else:
             print(f"[TWO_PHASE] Phase 1 無可行解({_p1_solver.status_name(_p1_status)}) → 退回單階段", flush=True)
 
-    solver = _build_solver(seed=_first_seed)
-    print(f"[SOLVE] profile={profile} using seed={_first_seed}{' (random_search=ON)' if random_search else ''}")
-    status = solver.solve(model)
-    print(f"[SOLVE] status={solver.status_name(status)}  wall_time={solver.wall_time:.1f}s")
+    _multi_seed_info = None
+    _second_seed = next((s for s in _pool if s != _first_seed), None)
+    if multi_seed == 1 and _second_seed is not None:
+        # 兩個 seed 同時跑,CPU 對半(總時間不變,避開 Railway 300s 上限)
+        # OR-Tools solve 會釋放 GIL,兩個 thread 真正平行
+        from concurrent.futures import ThreadPoolExecutor
+        _total_workers = pen("MAIN_SOLVE_WORKERS", 4)
+        _half = max(1, _total_workers // 2)
+        _seeds = [_first_seed, _second_seed]
+        _solvers = [_build_solver(seed=_sd, workers=_half) for _sd in _seeds]
+        print(f"[MULTI-SEED] profile={profile} 並跑 seeds={_seeds} workers={_half}x2"
+              f"{' (random_search=ON)' if random_search else ''}", flush=True)
+        with ThreadPoolExecutor(max_workers=2) as _ex:
+            _statuses = list(_ex.map(lambda _sv: _sv.solve(model), _solvers))
+        _ok = (cp_model.OPTIMAL, cp_model.FEASIBLE)
+        _cands = []
+        for _sd, _sv, _st in zip(_seeds, _solvers, _statuses):
+            _ov = _sv.objective_value if _st in _ok else None
+            print(f"[MULTI-SEED] seed={_sd} status={_sv.status_name(_st)} obj={_ov} wall={_sv.wall_time:.1f}s", flush=True)
+            _cands.append((_sd, _sv, _st, _ov))
+        _feasible = [c for c in _cands if c[3] is not None]
+        _pick = min(_feasible, key=lambda c: c[3]) if _feasible else _cands[0]
+        _used_seed, solver, status = _pick[0], _pick[1], _pick[2]
+        _multi_seed_info = {
+            "seeds": [{"seed": c[0], "status": c[1].status_name(c[2]), "objective": c[3]} for c in _cands],
+            "picked_seed": _used_seed,
+        }
+        print(f"[MULTI-SEED] 採用 seed={_used_seed}", flush=True)
+    else:
+        solver = _build_solver(seed=_first_seed)
+        print(f"[SOLVE] profile={profile} using seed={_first_seed}{' (random_search=ON)' if random_search else ''}")
+        status = solver.solve(model)
+        print(f"[SOLVE] status={solver.status_name(status)}  wall_time={solver.wall_time:.1f}s")
 
     # Fallback:任何 profile UNKNOWN 都自動輪替下一 seed(從 pool 挑一個不同的)
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        _next_seed = next((s for s in _pool if s != _first_seed), _first_seed)
+        _tried = {_first_seed} | ({_second_seed} if _multi_seed_info else set())
+        _next_seed = next((s for s in _pool if s not in _tried), _first_seed)
         if _next_seed != _first_seed:
             print(f"[SOLVE FALLBACK] {profile} seed={_first_seed} 卡住,換 seed={_next_seed} 再試")
             solver = _build_solver(seed=_next_seed)
@@ -2865,6 +2896,7 @@ def generate_schedule(
             "solver_wall_time": round(solver.wall_time, 2),
             "used_seed": _used_seed,                             # 前端 cache best seed 用
             "random_search": bool(random_search),
+            "multi_seed": _multi_seed_info,
         },
     }
 
