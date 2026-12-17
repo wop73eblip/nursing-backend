@@ -1614,13 +1614,11 @@ def generate_schedule(
                 if direct_sw_vars:
                     penalties.append(sum(direct_sw_vars) * R)
                     # 硬上限：每人全週期「沒休就換」次數 ≤ DIRECT_SWITCH_HARD_CAP
-                    # 語意對齊 ISO_MAX_PER_NURSE 等：-1=不限制；0=完全禁止；N>0=上限 N。離職者跳過，樣本小易 INFEASIBLE
+                    # 語意對齊 ISO_MAX_PER_NURSE 等：-1=不限制；0=完全禁止；N>0=上限 N。
+                    # 2026-12-18 用戶要求:離職者也要遵守(不再跳過)
                     _dsw_hard_cap = pen("DIRECT_SWITCH_HARD_CAP", 1)
-                    _dep_here_dsw = dep_info.get(nurses[m]["uid"])
                     _nurse_name_dsw = nurses[m].get("name") or nurses[m].get("uid")  # 用當前 m 的真實名字(避免 stale nurse_name)
-                    if _dep_here_dsw:
-                        print(f"[DSW] {_nurse_name_dsw} 離職者,跳過沒休就換硬上限(eff_days={_dep_here_dsw['eff_days']}/{n})")
-                    elif _dsw_hard_cap >= 0:
+                    if _dsw_hard_cap >= 0:
                         _a_dsw = model.new_bool_var(f"a_dsw_hard_{m}")
                         model.add(sum(direct_sw_vars) <= _dsw_hard_cap).only_enforce_if(_a_dsw)
                         _lbl_dsw = "禁止任何沒休就換" if _dsw_hard_cap == 0 else f"沒休就換次數 ≤ {_dsw_hard_cap}"
@@ -1852,6 +1850,14 @@ def generate_schedule(
     # 一旦無解，可用 solver.sufficient_assumptions_for_infeasibility() 反查互相矛盾的規則。
     if assume_reg:
         model.add_assumptions([lit for lit, _ in assume_reg])
+
+    # 保留一份「乾淨」模型(只含全部硬規則),給 SA 微調後做總檢查用。
+    # 之後的 local re-solve 會在 model 上加「固定非熱點格」的約束,不能拿來驗證。
+    try:
+        _model_pristine = model.clone()
+    except Exception as _ce:
+        _model_pristine = None
+        print(f"[SA-GUARD] 模型 clone 失敗,SA 後總檢查停用: {_ce}")
 
     # ── 暖啟動：若 body 帶入上次結果，餵給 solver 當 hint（僅提示、不強制；被硬約束反駁時自動忽略）
     # 直接從 Python 呼叫時 body 可能是 FastAPI Body sentinel 物件,不是 dict → 安全判斷
@@ -2417,6 +2423,16 @@ def generate_schedule(
                 _sa_allowed_si[_m] = {SI[_s] for _s in _allowed} | {3}
             _sa_fixed_si = {_m: FIXED_SHIFT_MAP.get(_sa_attr_map[_m]) for _m in range(M)}
             _sa_dev_cap = {_m: 0 for _m in range(M)}
+            # H21 沒休就換硬上限(與 CP-SAT 同規則:單班種、固定班不套用;離職者也套用)
+            _sa_dsw_cap_val = pen("DIRECT_SWITCH_HARD_CAP", 1)
+            _sa_direct_cap: dict = {}
+            for _m in range(M):
+                _attr = _sa_attr_map[_m]
+                _ntypes = len([c for c in SHIFT_ALLOWED.get(_attr, WORK_SHIFTS) if c in WORK_SHIFTS])
+                if _ntypes <= 1 or FIXED_SHIFT_MAP.get(_attr) is not None:
+                    _sa_direct_cap[_m] = -1
+                else:
+                    _sa_direct_cap[_m] = _sa_dsw_cap_val
 
             # 建 ratio pairs per nurse(依 attr 建 2/3 pairs)
             def _sa_r(attr_key: str, generic_key: str, uid: str) -> int:
@@ -2471,10 +2487,48 @@ def generate_schedule(
                 cooling=pen_float("SA_COOLING", 0.9995),
                 no_improve_limit=pen("SA_NO_IMPROVE", 20000),
                 seed=_used_seed,
+                direct_cap=_sa_direct_cap,
+                direct_pen=int(pen("DIRECT_SWITCH_PENALTY", 1000) * SWITCH_MULT),
             )
+            _sa_start = dict(_sa_assign)   # sa_polish 會原地改 assign,先留起點
             _sa_best, _sa_stats = sa_polish(_sa_assign, _sa_ctx, logger=print)
-            # 用 SA 結果覆寫,讓 _xval 讀新解
-            _local_snapshot_fallback = _sa_best
+
+            # ── SA 後總檢查:把 SA 結果每格固定,丟回「乾淨模型」驗證全部硬規則。
+            #    有任何一條被破壞(或驗不出來) → 整份丟棄,改用 CP-SAT 原解。
+            _sa_changed = sum(1 for k, v in _sa_best.items() if _sa_start.get(k) != v)
+            _sa_ok = True
+            if _sa_changed == 0 and not os.getenv("SA_GUARD_FORCE"):
+                print("[SA-GUARD] SA 沒有改動任何格,略過檢查")
+            elif _model_pristine is None:
+                _sa_ok = False
+                print("[SA-GUARD] 無乾淨模型可驗證,保守丟棄 SA 結果")
+            else:
+                try:
+                    _gm = _model_pristine.clone()
+                    try:
+                        _gm.clear_objective()
+                    except AttributeError:
+                        _gm.minimize(0)
+                    try:
+                        _gm.clear_hints()
+                    except AttributeError:
+                        pass
+                    for (_m, _t), _v in _sa_best.items():
+                        _xv = x[_m][_t]
+                        if not isinstance(_xv, int):
+                            _gm.add(_xv == int(_v))
+                    _gs = cp_model.CpSolver()
+                    _gs.parameters.max_time_in_seconds = pen_float("SA_GUARD_SECONDS", 20.0)
+                    _gs.parameters.num_workers = 8
+                    _gst = _gs.solve(_gm)
+                    _sa_ok = _gst in (cp_model.OPTIMAL, cp_model.FEASIBLE)
+                    print(f"[SA-GUARD] 改動 {_sa_changed} 格,硬規則驗證 status={_gs.status_name(_gst)} "
+                          f"wall={_gs.wall_time:.1f}s → {'採用 SA 結果' if _sa_ok else '丟棄 SA 結果,改用 CP-SAT 原解'}")
+                except Exception as _ge:
+                    _sa_ok = False
+                    print(f"[SA-GUARD] 驗證例外,保守丟棄 SA 結果: {_ge}")
+            # 用 SA 結果覆寫,讓 _xval 讀新解;驗證失敗則還原成 CP-SAT 起點
+            _local_snapshot_fallback = _sa_best if _sa_ok else _sa_start
         except Exception as _sa_e:
             print(f"[SA] polish 失敗,fallback 到 CP-SAT 解: {_sa_e}")
             import traceback; traceback.print_exc()

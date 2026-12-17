@@ -10,6 +10,8 @@ SA post-processing (Phase 1)
   - no reverse shift (E→D, N→E, N→D)
   - max_consec 連上限 (視窗)
   - 每週 shift types ≤ 2
+  - H21 沒休就換硬上限
+  (其他硬規則由 generate.py 的「SA 後總檢查」用 CP-SAT 把關,違反就整份丟棄)
   - leader >= 1, 資深 >= min(2, req)(D/E/N 統一 = leader+second)
 
 軟分只算 3 項(Phase 1 最痛的):
@@ -72,9 +74,42 @@ class SAContext:
     no_improve_limit: int = 20000
     # RNG seed
     seed: int = 0
+    # H21 沒休就換硬上限:m -> cap(-1 或缺 = 不限制;單班種/固定班已在呼叫端設 -1)
+    direct_cap: dict = field(default_factory=dict)
+    # S1 沒休就換扣分(每次)，讓 SA 評分跟 CP-SAT 目標一致，不會為了別的分數多製造沒休就換
+    direct_pen: int = 0
 
 
 # ─── 軟分計算 ─────────────────────────────────────────────
+def _direct_switch_count(hist: list[int], assign_m: list[int]) -> int:
+    """沒休就換次數:相鄰兩天都是上班(D/E/N)且班別不同。
+    與 CP-SAT 一致:前一天可在 history,後一天必須在本週期內。"""
+    seq = list(hist) + list(assign_m)
+    h = len(hist)
+    cnt = 0
+    for i in range(max(1, h), len(seq)):
+        p, c = seq[i - 1], seq[i]
+        if p in WORK_SI and c in WORK_SI and p != c:
+            cnt += 1
+    return cnt
+
+
+def _nurse_soft_score(m: int, assign_m: list[int], ctx: "SAContext") -> int:
+    s = _seg_count_for_nurse(assign_m) * ctx.seg_pen
+    if not ctx.halftime.get(m, False):
+        s += _short_block_penalty_for_nurse(assign_m, ctx.ultra_pen, ctx.short_pen)
+    cnt = [0, 0, 0]
+    for v in assign_m:
+        if v < 3:
+            cnt[v] += 1
+    pairs = ctx.ratio_pairs.get(m, [])
+    if pairs:
+        s += _dist_penalty_for_nurse((cnt[0], cnt[1], cnt[2]), pairs, ctx.dist_pen)
+    if ctx.direct_pen:
+        s += _direct_switch_count(ctx.hist_si.get(m, []), assign_m) * ctx.direct_pen
+    return s
+
+
 def _seg_count_for_nurse(assign_m: list[int]) -> int:
     """每人「段數 - 1」總和(對 D/E/N 各算段數)。OFF/rest 穿透。"""
     total_over = 0
@@ -138,19 +173,7 @@ def _full_soft_score(assign: dict[tuple[int, int], int], ctx: SAContext) -> int:
     total = 0
     for m in range(ctx.M):
         assign_m = [assign[(m, t)] for t in range(ctx.n)]
-        # 段數(半職也算,因為它反映班種集中)
-        total += _seg_count_for_nurse(assign_m) * ctx.seg_pen
-        # 短塊(半職除外)
-        if not ctx.halftime.get(m, False):
-            total += _short_block_penalty_for_nurse(assign_m, ctx.ultra_pen, ctx.short_pen)
-        # DIST:算每人 D/E/N 天數
-        cnt = [0, 0, 0]
-        for v in assign_m:
-            if v < 3:
-                cnt[v] += 1
-        pairs = ctx.ratio_pairs.get(m, [])
-        if pairs:
-            total += _dist_penalty_for_nurse((cnt[0], cnt[1], cnt[2]), pairs, ctx.dist_pen)
+        total += _nurse_soft_score(m, assign_m, ctx)
     return total
 
 
@@ -250,6 +273,14 @@ def _swap_is_valid(
                 if not _reverse_shift_ok(seq, idx + k):
                     return False
         # 連上限不變(因為 sa, sb 都是上班)
+        # H21 沒休就換硬上限:換完超過上限、且比原本多 → 不准換
+        cap = ctx.direct_cap.get(m, -1)
+        if cap is not None and cap >= 0:
+            h = len(hist)
+            old_cnt = _direct_switch_count(hist, [assign[(m, tt)] for tt in range(ctx.n)])
+            new_cnt = _direct_switch_count(hist, seq[h:])
+            if new_cnt > cap and new_cnt > old_cnt:
+                return False
         return True
 
     if not check_person(a, sb):
@@ -320,17 +351,7 @@ def _delta_soft(
     # 舊分數:僅 a, b 兩人
     def score_for(m: int) -> int:
         assign_m = [assign[(m, tt)] for tt in range(ctx.n)]
-        s = _seg_count_for_nurse(assign_m) * ctx.seg_pen
-        if not ctx.halftime.get(m, False):
-            s += _short_block_penalty_for_nurse(assign_m, ctx.ultra_pen, ctx.short_pen)
-        cnt = [0, 0, 0]
-        for v in assign_m:
-            if v < 3:
-                cnt[v] += 1
-        pairs = ctx.ratio_pairs.get(m, [])
-        if pairs:
-            s += _dist_penalty_for_nurse((cnt[0], cnt[1], cnt[2]), pairs, ctx.dist_pen)
-        return s
+        return _nurse_soft_score(m, assign_m, ctx)
 
     old = score_for(a) + score_for(b)
     # 暫改
