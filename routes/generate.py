@@ -386,6 +386,10 @@ def generate_schedule(
     assume_reg: list[tuple[object, str]] = []  # (BoolVar, 人類可讀標籤)
     # Bug 3 三次修正:保存 ★ 名單人的 (free_off vars, off_days 目標),供「實際多拿 N 天 OFF」硬約束使用
     _extra_off_data_by_m: dict[int, tuple[list, int]] = {}  # m_i → (free_off list, off_days)
+    # 額外特休(2026-12-18 用戶規則):OFF 只到基本配額,超過的休假一律算特休 V。
+    # ev_vars[(m,t)] = 1 → 該格是休假但標成「額外 V」(不算 OFF、不能湊一例一休、不受離職者每週 OFF 上限)
+    ev_vars: dict[tuple[int, int], object] = {}
+    EXTRA_V_CODE = "V"
     # 行政班格 (m, t)：這些格視同 D 套用 D 規則，但不佔臨床人力（S1/S11/S12 排除）
     admin_cells: set[tuple[int, int]] = set()
     # 優化 #11:預填已鎖格的 (m, t) → si 查詢(0=D, 1=E, 2=N, 3=OFF),供 mentor_diff 常數化
@@ -533,7 +537,7 @@ def generate_schedule(
         # 離職者:採用對照表動態 quota(eff_days → min_off/max_off),SLACK=0 不允許少於 min_off
         if _dep:
             off_days = _dep["min_off"]        # 下限(硬規則來自 1 例 1 休 + partial 6)
-            off_upper = _dep["max_off"]       # 上限(超過罰 OVER_OFF_PENALTY)
+            off_upper = _dep["min_off"]       # OFF 上限 = 基本配額(含國定假日);超過的休假改排額外 V
             _slack_max = 0                    # 離職者不允許 slack
         else:
             guaranteed_off = part_off if is_ht else full_off
@@ -544,6 +548,28 @@ def generate_schedule(
 
         # 應休 OFF（排除 LEAVE_ADJUST + 離職者的鎖定 OFF）
         free_off = [b[m][t][3] for t in range(n) if t not in leave_adjust_days_m and t not in terminated_days_m]
+        # ── 額外特休 V:只有「沒預填」的休假格可以變成額外 V;預填的 OFF 維持 OFF
+        _ev_m: dict[int, object] = {}
+        _prefilled_off_cnt = 0
+        for t in range(n):
+            if t in leave_adjust_days_m or t in terminated_days_m:
+                continue
+            _row_ev = existing.get((uid, cycle_dates[t]))
+            if _row_ev and _row_ev.get("shift"):
+                if b[m][t][3] is not None and (_row_ev.get("shift") in REST_CODES or _row_ev.get("shift") == "OFF"):
+                    _prefilled_off_cnt += 1
+                continue
+            _ev = model.new_bool_var(f"ev_{m}_{t}")
+            model.add(_ev <= b[m][t][3])
+            _ev_m[t] = _ev
+            ev_vars[(m, t)] = _ev
+        _ev_sum = sum(_ev_m.values()) if _ev_m else 0
+        # 離職者 partial=6 的「至少 1 天 OFF」必須是真 OFF,不能用額外 V 湊
+        if _dep and _dep["partial_days"] == 6 and _ev_m:
+            _p6 = list(range(_dep["full_weeks"] * 7, _dep["eff_days"]))
+            _p6_ev = [_ev_m[t] for t in _p6 if t in _ev_m]
+            if _p6_ev:
+                model.add(sum(b[m][t][3] for t in _p6 if t not in leave_adjust_days_m) - sum(_p6_ev) >= 1)
         # Bug 3 三次修正:保存 ★ 名單人的資料,供下方「實際多拿 N 天 OFF」硬約束使用
         if nurse.get("uid") in _extra_off_uids:
             _extra_off_data_by_m[m] = (free_off, off_days)
@@ -558,6 +584,11 @@ def generate_schedule(
         # 全職過休比半職貴 → 讓 solver 優先把多餘 OFF 分給半職(填滿他們 quota),而非全職
         over_off = model.new_int_var(0, n, f"over_off_{m}")
         model.add(sum(free_off) <= off_upper + over_off)
+        # 額外特休:OFF(=休假 − 額外V)不得超過基本配額(預填 OFF 本身已超過時以預填數為準);
+        # 額外 V ≤ over_off(over_off 被最小化 ≈ 超出配額的天數)→ 額外 V 恰好 = 超出配額的部分
+        if _ev_m:
+            model.add(sum(free_off) - _ev_sum <= max(off_upper, _prefilled_off_cnt))
+            model.add(_ev_sum <= over_off)
         _over_off_pen = pen("OVER_OFF_PENALTY_HALF", 300) if is_ht else pen("OVER_OFF_PENALTY_FULL", 1500)
         # 多餘 OFF 優先分配:本期想多放假的人,把罰值大幅下調 → solver 優先把多餘 OFF 塞給他
         _in_extra_off_list = nurse.get("uid") in _extra_off_uids
@@ -639,7 +670,8 @@ def generate_schedule(
                     free_in_week.append(t)
             if free_in_week and "weekly_rest" not in DEBUG_SKIP and not is_ht:
                 # 半職跳過:應休天數本來就多(part_off 預設 19),勞基法一例一休主要針對全職
-                week_rest_sum = sum(b[m][t][3] for t in rest_eligible)
+                # 只算 OFF:額外特休 V 不能拿來湊一例一休(特休不能抵例假)
+                week_rest_sum = sum(b[m][t][3] for t in rest_eligible) - sum(_ev_m[t] for t in rest_eligible if t in _ev_m)
                 # 優化 #3:S2 與 S3 互斥(S3 ≥2 完全蘊涵 S2 ≥1,開 S3 就不建 S2)
                 # 省掉 N 個 bool + N 條 reification + N 個 assume_reg 項(20人×4週=80項)
                 if one_in_seven:
@@ -672,7 +704,7 @@ def generate_schedule(
                     continue  # 整週都在離職後,跳過
                 _week_rest = sum(
                     b[m][t][3] for t in _week_t if t not in leave_adjust_days_m
-                )
+                ) - sum(_ev_m[t] for t in _week_t if t in _ev_m)   # 只算 OFF,額外 V 不受每週上限
                 _bv = model.new_int_var(0, max(1, _hol), f"off_bonus_{m}_{wi}")
                 model.add(_week_rest <= 2 + _bv)   # 純硬約束,不走 assume_reg
                 _bonus_vars_m.append(_bv)
@@ -2547,8 +2579,19 @@ def generate_schedule(
             v = 3
         return max(0, min(3, v))
     schedules: dict[str, list[str]] = {}
+    _extra_v_count: dict[str, int] = {}   # uid → 額外特休 V 天數
     for m, nurse in enumerate(nurses):
         sched = [SHIFT_NAMES[_xval(m, t)] for t in range(n)]
+        # 額外特休:超過基本配額的休假改標 V(SA 只換上班格,不影響休假格,所以讀 solver 值即可)
+        for t in range(n):
+            _evv = ev_vars.get((m, t))
+            if _evv is not None and sched[t] == "OFF":
+                try:
+                    if int(solver.value(_evv)) == 1:
+                        sched[t] = EXTRA_V_CODE
+                        _extra_v_count[nurse["uid"]] = _extra_v_count.get(nurse["uid"], 0) + 1
+                except Exception:
+                    pass
         # 還原特休、指定休（不被 CP-SAT 覆蓋，從 existing 讀回）
         for t, d_str in enumerate(cycle_dates):
             key = (nurse["uid"], d_str)
@@ -2585,6 +2628,11 @@ def generate_schedule(
                 f"{_nm}:eff_days={_info['eff_days']}, min_off={_info['min_off']}, max_off={_info['max_off']}, holiday={_info.get('holiday_in_service', 0)}"
             )
         warnings.append(f"ℹ 離職者處理:{len(dep_info)} 人(" + "; ".join(_dep_lines) + ")")
+    # 額外特休 V(超過基本 OFF 配額的休假)
+    if _extra_v_count:
+        _uid2name = {x["uid"]: (x.get("name") or x["uid"]) for x in nurses}
+        warnings.append("ℹ 額外特休 V(超過基本 OFF 配額的休假,Excel 淡紫色):"
+                        + "、".join(f"{_uid2name.get(u, u)} {c} 天" for u, c in _extra_v_count.items()))
     if _extra_rules_diag:
         warnings.extend(_extra_rules_diag)
     # ── 多餘 OFF 分配名單:每人實際結果診斷(為什麼沒多拿 OFF?一眼看出)
@@ -2595,9 +2643,13 @@ def generate_schedule(
         def _nurse_detail(mi: int) -> dict:
             n_ = nurses[mi]
             la_set = leave_adjust_per_m.get(mi, set())
-            actual_off = sum(1 for _t in range(n) if _xval(mi, _t) == 3 and _t not in la_set)
+            # 離職者:只算在職期間(離職後鎖的 OFF 不算),基本配額用離職者對照表 min_off
+            _dep_d = dep_info.get(n_["uid"])
+            _t_end = _dep_d["eff_days"] if _dep_d else n
+            actual_off = sum(1 for _t in range(_t_end) if _xval(mi, _t) == 3 and _t not in la_set)
             is_ht = bool(n_.get("halftime"))
-            quota = max(0, min(part_off if is_ht else full_off, n - len(la_set) - 1))
+            quota = (_dep_d["min_off"] if _dep_d
+                     else max(0, min(part_off if is_ht else full_off, n - len(la_set) - 1)))
             attr = n_.get("attr", "?")
             lvl = n_.get("level", "")
             # 預填工作鎖定格數(從 locked_si_counts_per_m 或 x value 推算)
@@ -2646,7 +2698,7 @@ def generate_schedule(
             _cap_detail = "、".join(f"{sh}{_leader_cap_per_shift.get(sh, 0)}人" for sh in d["allowed_shifts"])
             if d["over"] > 0:
                 _extra_lines.append(
-                    f"✅ {d['name']}{_tag_s}:應休 {d['quota']}、實際 {d['actual_off']}、**多拿 {d['over']} 天** ← 功能生效"
+                    f"✅ {d['name']}{_tag_s}:基本 OFF {d['quota']}、實際休 {d['actual_off']}、**多拿 {d['over']} 天(排成特休 V)** ← 功能生效"
                 )
             else:
                 _reasons = []
@@ -2660,7 +2712,7 @@ def generate_schedule(
                     _reasons.append(f"固定班 {d['attr']} 只能上 1 種班")
                 _reason_s = "、".join(_reasons) if _reasons else "penalty 不夠強或其他人更優"
                 _extra_lines.append(
-                    f"⚠ {d['name']}{_tag_s}:應休 {d['quota']}、實際 {d['actual_off']}、多拿 0 天 ← 未生效\n      卡點:{_reason_s}"
+                    f"⚠ {d['name']}{_tag_s}:基本 OFF {d['quota']}、實際休 {d['actual_off']}、多拿 0 天 ← 未生效\n      卡點:{_reason_s}"
                 )
         # 對照組:實際 over > 0 的前 5 人(不管在不在名單),讓使用者看誰拿走了 OFF
         _all_over_rows: list[tuple[int, int, dict]] = []   # (over_days, mi, detail)
@@ -2990,6 +3042,10 @@ def commit_schedule(
         f"{r['nurse_uid']}_{r['date']}": r.get("confirmed", False)
         for r in (existing_res.data or [])
     }
+    # 原本是空白的格(列存在但 shift 為空) → 生成後也算「系統生成」,Excel 才不會誤標成人工預填
+    _blank_keys = {
+        f"{r['nurse_uid']}_{r['date']}" for r in (existing_res.data or []) if not r.get("shift")
+    }
 
     to_insert, to_update = [], []
     generated_keys = []
@@ -3003,6 +3059,8 @@ def commit_schedule(
                     skipped_confirmed += 1
                     continue  # 已確認且不覆蓋 → 跳過
                 to_update.append({"nurse_uid": nurse_uid, "date": d_str, "shift": shift})
+                if key in _blank_keys:
+                    generated_keys.append(key)
             else:
                 to_insert.append({
                     "code": key, "label": shift,

@@ -50,6 +50,7 @@ def _build_matrix_excel(
     rest_codes: set[str] | None = None,          # 計入應休天數的班別（OFF、半）
     demand: dict[str, tuple[int, int, int]] | None = None,  # date → (需求D, 需求E, 需求N)
     special_date_cols: set[str] | None = None,   # 特殊日期覆蓋 → 表頭標黃
+    extra_v_keys: set[str] | None = None,        # f"{uid}_{date}" → 系統額外排的特休 V(淡紫底)
 ) -> io.BytesIO:
     """矩陣式班表：列=護理師、欄=日期；OFF 紅字；人工預填淡黃底；底部 D/E/N 每日統計；
     右側 OFF 天數合計；人數不足當日統計標黃；特殊日期表頭標黃。"""
@@ -65,6 +66,8 @@ def _build_matrix_excel(
     fill_header   = PatternFill("solid", fgColor="D9EAF7")
     fill_weekend  = PatternFill("solid", fgColor="EDEDED")
     fill_manual   = PatternFill("solid", fgColor="FFF9DB")   # 很淡的黃：人工預填
+    fill_extra_v  = PatternFill("solid", fgColor="E9D5FF")   # 淡紫:系統額外排的特休 V(超過基本 OFF 配額)
+    extra_v_keys = extra_v_keys or set()
     fill_special  = PatternFill("solid", fgColor="FFF176")   # 特殊日期表頭：黃
     fill_short    = PatternFill("solid", fgColor="FFF176")   # 人數不足：黃
     red_font  = Font(color="FF0000", size=10)
@@ -161,7 +164,9 @@ def _build_matrix_excel(
             cell.alignment = center
             cell.border = thin
             cell.font = red_font if shift == "OFF" else norm_font
-            if f"{nr['uid']}_{d_str}" in manual_keys and shift:
+            if f"{nr['uid']}_{d_str}" in extra_v_keys and shift:
+                cell.fill = fill_extra_v
+            elif f"{nr['uid']}_{d_str}" in manual_keys and shift:
                 cell.fill = fill_manual
             elif ci in special_cols:
                 cell.fill = fill_special
@@ -241,6 +246,17 @@ def _build_matrix_excel(
     for col in week_cols:
         ws.column_dimensions[openpyxl.utils.get_column_letter(col)].width = 8
     ws.freeze_panes = "B3"
+
+    # 顏色說明
+    ri += 1
+    _lg1 = ws.cell(row=ri, column=2, value="預填")
+    _lg1.fill = fill_manual; _lg1.border = thin; _lg1.alignment = center
+    ws.cell(row=ri, column=3, value="人工預填的班別(含請假)").font = norm_font
+    if extra_v_keys:
+        ri += 1
+        _lg2 = ws.cell(row=ri, column=2, value="V")
+        _lg2.fill = fill_extra_v; _lg2.border = thin; _lg2.alignment = center
+        ws.cell(row=ri, column=3, value="系統額外排的特休(超過基本 OFF 配額的休假)").font = norm_font
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -323,12 +339,15 @@ def export_schedule(
     cycle_dates = _date_range(start_str, end_str)
     shift_map: dict[str, dict[str, str]] = {}
     manual_keys: set[str] = set()
+    extra_v_keys: set[str] = set()
     for r in (shifts_res.data or []):
         if not r.get("shift"):
             continue
         key = f"{r['nurse_uid']}_{r['date']}"
         if key not in generated_keys:
             manual_keys.add(key)  # 人工預填（非系統生成）→ 淡黃底
+        elif r["shift"] == "V":
+            extra_v_keys.add(key)  # 系統生成格出現 V = 額外特休 → 淡紫底
         shift_map.setdefault(r["nurse_uid"], {})[r["date"]] = r["shift"]
     nurse_rows = [
         {
@@ -342,7 +361,8 @@ def export_schedule(
 
     demand, special_cols = _compute_demand(rules, cycle_dates)
     buf = _build_matrix_excel("完整班表", cycle_dates, nurse_rows, manual_keys,
-                              rest_codes=rest_codes, demand=demand, special_date_cols=special_cols)
+                              rest_codes=rest_codes, demand=demand, special_date_cols=special_cols,
+                              extra_v_keys=extra_v_keys)
     filename = f"完整班表_{start_str}_{end_str}.xlsx"
     return StreamingResponse(
         buf,
@@ -409,8 +429,13 @@ def export_temp(
     ]
 
     demand, special_cols = _compute_demand(rules, body.cycle_dates)
+    extra_v_keys = {
+        f"{uid}_{d}" for uid, ds in body.schedules.items() for d, sh in ds.items()
+        if sh == "V" and f"{uid}_{d}" not in manual_keys
+    }
     buf = _build_matrix_excel("暫時班表", body.cycle_dates, nurse_rows, manual_keys,
-                              rest_codes=rest_codes, demand=demand, special_date_cols=special_cols)
+                              rest_codes=rest_codes, demand=demand, special_date_cols=special_cols,
+                              extra_v_keys=extra_v_keys)
     filename = f"暫時班表_{start_str}_{end_str}.xlsx"
     return StreamingResponse(
         buf,
