@@ -26,6 +26,114 @@ router = APIRouter()
 
 
 
+def _explain_minimal_core(model, assume_reg, budget: float = 60.0) -> dict:
+    """診斷模式:找出「最小衝突集合」= 拿掉其中任何一條就排得出來的條件組合。
+    做法:全部條件開著求可行性 → 取求解器給的衝突核心 → 逐條試拿掉,拿掉後仍無解就丟掉(不是兇手)。"""
+    import time as _time
+    _t0 = _time.time()
+    try:
+        model.clear_objective()
+    except AttributeError:
+        model.minimize(0)
+    try:
+        model.clear_hints()
+    except AttributeError:
+        pass
+    lits = [l for l, _ in assume_reg]
+    label_of = {l.index: lbl for l, lbl in assume_reg}
+    lit_of = {l.index: l for l in lits}
+
+    def _solve(ass, tl):
+        model.clear_assumptions()
+        model.add_assumptions(ass)
+        sv = cp_model.CpSolver()
+        sv.parameters.max_time_in_seconds = max(0.5, tl)
+        sv.parameters.num_workers = 8
+        return sv.solve(model), sv
+
+    st, sv = _solve(lits, min(30.0, budget))
+    if st != cp_model.INFEASIBLE:
+        print(f"[EXPLAIN] 全部條件求解 status={sv.status_name(st)},無法取得衝突集合")
+        return {"explain": True, "status": sv.status_name(st), "core": [], "minimal": False}
+    core = [lit_of[abs(i)] if abs(i) in lit_of else lit_of.get(i) for i in sv.sufficient_assumptions_for_infeasibility()]
+    core = [c for c in core if c is not None]
+    print(f"[EXPLAIN] 初始衝突核心 {len(core)} 條")
+    minimal = True
+    i = 0
+    while i < len(core):
+        remain = budget - (_time.time() - _t0)
+        if remain <= 1:
+            minimal = False
+            break
+        trial = core[:i] + core[i + 1:]
+        st2, sv2 = _solve(trial, min(8.0, remain))
+        if st2 == cp_model.INFEASIBLE:
+            sub = set(abs(x) for x in sv2.sufficient_assumptions_for_infeasibility())
+            core = [c for c in trial if c.index in sub] or trial
+            i = min(i, len(core))
+        else:
+            if st2 != cp_model.FEASIBLE and st2 != cp_model.OPTIMAL:
+                minimal = False   # 逾時:保守保留
+            i += 1
+    labels = []
+    for c in core:
+        lb = label_of.get(c.index)
+        if lb and lb not in labels:
+            labels.append(lb)
+    print(f"[EXPLAIN] 最小衝突集合 {len(labels)} 條(minimal={minimal},{_time.time() - _t0:.1f}s):")
+    for lb in labels:
+        print(f"  ✗ {lb}")
+    return {"explain": True, "status": "INFEASIBLE", "core": labels, "minimal": minimal}
+
+
+def _format_explain_card(ex) -> str:
+    """把最小衝突集合轉成給使用者看的白話說明。"""
+    if not isinstance(ex, dict) or not ex.get("core"):
+        return ""
+    core = ex["core"]
+    import re as _re
+    # 找出條件裡提到的人名(預填/班別限制以人名開頭;規則以「— 人名」結尾)
+    names = []
+    for lb in core:
+        m1 = _re.search(r"— (.+)$", lb)
+        nm = m1.group(1).strip() if m1 else lb.split(" ")[0]
+        if nm and nm not in names and not nm.startswith(("孤立日總數", "王不見王", "slack", "over", "應休優先")):
+            names.append(nm)
+    if len(names) == 1:
+        head = f"❌ 排不出來:問題集中在「{names[0]}」,以下 {len(core)} 個條件無法同時成立"
+    else:
+        head = f"❌ 排不出來:以下 {len(core)} 個條件無法同時成立"
+    lines = [head + ":"]
+    for lb in core:
+        if "預填" in lb or "已確認" in lb:
+            tip = "← 可改這格預班"
+        elif "班別限制" in lb:
+            tip = "← 可調整班別限制的日期或班別"
+        elif "王不見王" in lb:
+            tip = "← 可調整王不見王設定"
+        else:
+            tip = "← 可在排班規則放寬"
+        lines.append(f"  • {lb}  {tip}")
+    lines.append("")
+    lines.append("💡 改掉上面「任何一個」條件就能排出來。")
+    if not ex.get("minimal", True):
+        lines.append("(診斷時間有限,清單可能多列了幾條不相關的條件)")
+    return "\n".join(lines)
+
+
+class _ExplainModel(cp_model.CpModel):
+    """診斷模式用:_ctx 不為 None 時,每條 add() 的約束都掛上 _ctx 開關(= 可被點名、可被拿掉的條件)"""
+    def __init__(self):
+        super().__init__()
+        self._ctx = None
+
+    def add(self, ct, *args, **kwargs):
+        c = super().add(ct, *args, **kwargs)
+        if self._ctx is not None:
+            c.only_enforce_if(self._ctx)
+        return c
+
+
 @router.post("/schedule/generate")
 def generate_schedule(
     overwrite_confirmed: bool = False,
@@ -37,6 +145,7 @@ def generate_schedule(
     skip_cells: str = "",         # 除錯:逗號分隔 uid:date,跳過這些特定格(用於細粒度 bisection)
     two_phase: int = 0,           # 1=兩階段求解(Phase1 找可行解 → Phase2 暖啟動優化),適合硬約束多卡 UNKNOWN 場景
     multi_seed: int = 0,          # 1=多種子並跑:兩個 seed 同時解(CPU 對半),留 objective 較低者
+    explain: int = 0,             # 內部用:1=診斷模式(排不出來時自動呼叫),把預填/限制/各規則都變成可點名條件,回傳最小衝突集合
     body: dict = Body(default={}),   # 可選 body:{"hint_schedules": {uid: {date: shift}}} 供暖啟動
     current_user: dict = Depends(require_roles("admin", "superadmin", "dual")),
 ):
@@ -357,7 +466,21 @@ def generate_schedule(
     hist_si: dict[int, list[int]] = {}
 
     # ── CP-SAT 模型
-    model = cp_model.CpModel()
+    model = _ExplainModel() if explain else cp_model.CpModel()
+
+    # ── 診斷模式:把一段約束包成「可點名的條件」(一個 assumption 開關);一般模式不做事
+    _grp_stack: list = []
+    def _grp_begin(label: str):
+        if not explain:
+            return
+        _lit = model.new_bool_var(f"grp_{len(assume_reg)}")
+        assume_reg.append((_lit, label))
+        _grp_stack.append(model._ctx)
+        model._ctx = _lit
+    def _grp_end():
+        if not explain or not _grp_stack:
+            return
+        model._ctx = _grp_stack.pop()
     leave_adjust_per_m: dict[int, set[int]] = {}  # 各護理師的 LEAVE_ADJUST 天索引
     locked_si_counts_per_m: dict[int, list[int]] = {}  # 各護理師已鎖定工作班數量 [D,E,N]（供比例硬上限讓路）
     off_slack_vars: list[tuple[int, any]] = []     # (m, slack_var, pen) for shortage warning
@@ -456,6 +579,8 @@ def generate_schedule(
                 continue
             orig_shift = row["shift"]
             confirmed = row.get("confirmed", False)
+            _grp_end()
+            _grp_begin(f"{nurse_name} {int(d_str[5:7])}/{int(d_str[8:10])} {'已確認' if confirmed else '預填'} {orig_shift}")
 
             # 已確認班 + overwrite_confirmed → 跳過（讓 CP-SAT 重排）
             if confirmed and overwrite_confirmed:
@@ -515,6 +640,7 @@ def generate_schedule(
                             f"【班種衝突】{nurse_name}（{attr}）{d_str} {_pf_verb} {orig_shift} 班"
                         )
 
+        _grp_end()   # 結束最後一格預填的條件
         # ── 允許班種限制（輪班類硬限制；固定班改用軟懲罰；例外日跳過）
         # 自由格仍嚴格維持原班屬允許班種（不含例外班種）。例外日鎖定造成的第三種班種
         # 疊加「硬規則4：每週至多兩種班別」（絕對值，見下方）後，會自然逼迫求解器
@@ -523,6 +649,7 @@ def generate_schedule(
         if fixed_si is None:
             allowed = SHIFT_ALLOWED.get(attr, WORK_SHIFTS)
             allowed_si = set(SI[s] for s in allowed) | {3}
+            _grp_begin(f"輪班屬性 {attr} 只能上 {'/'.join(SHIFT_ALLOWED.get(attr, WORK_SHIFTS))} — {nurse_name}")
             if "allowed" not in DEBUG_SKIP:
                 # 嚴格禁止非 attr 班別
                 for t in range(n):
@@ -533,6 +660,7 @@ def generate_schedule(
                             model.add(b[m][t][s] == 0)
 
         # ── 休假天數（LEAVE_ADJUST 不計入應休名額）
+            _grp_end()
         la_count = len(leave_adjust_days_m)
         # 離職者:採用對照表動態 quota(eff_days → min_off/max_off),SLACK=0 不允許少於 min_off
         if _dep:
@@ -578,10 +706,12 @@ def generate_schedule(
         # 半職使用 slack 罰更重(讓 solver 優先填滿半職 quota,而非用 slack)
         _slack_pen_m = pen("SLACK_PENALTY_HALF", 1000) if is_ht else pen("SLACK_PENALTY_FULL", 200)
         off_slack_vars.append((m, off_slack, _slack_pen_m))
+        _grp_begin(f"應休至少 {off_days} 天 — {nurse_name}")
         if "offdays" not in DEBUG_SKIP:
             model.add(sum(free_off) >= off_days - off_slack)  # 軟下限：最多縮減 SLACK_MAX_PER_NURSE 天
         # 超出應休天數的部分用高懲罰軟約束取代硬上限，避免供需差造成 INFEASIBLE
         # 全職過休比半職貴 → 讓 solver 優先把多餘 OFF 分給半職(填滿他們 quota),而非全職
+        _grp_end()
         over_off = model.new_int_var(0, n, f"over_off_{m}")
         model.add(sum(free_off) <= off_upper + over_off)
         # 額外特休:OFF(=休假 − 額外V)不得超過基本配額(預填 OFF 本身已超過時以預填數為準);
@@ -625,6 +755,7 @@ def generate_schedule(
             else:
                 model.add(target_var == 0).only_enforce_if(cond)
 
+        _grp_begin(f"反向班禁止(E→D、N→E、N→D 要隔 OFF) — {nurse_name}")
         if no_reverse and "reverse" not in DEBUG_SKIP:
             for t in range(-1, n - 1):
                 # E 後緊接 D 禁止（E→D 需要 1 天 OFF 間隔）
@@ -640,6 +771,7 @@ def generate_schedule(
         # ── 硬規則 3：每週至少一天應休（OFF 或半），LEAVE_ADJUST（V、員、喪⋯）不計入
         # 離職者:terminated_days_m 也排除(鎖定 OFF 不算進週應休)
         # partial=6 強制 1 OFF 的規則已在上方單獨處理,此處全跳過該部分週
+        _grp_end()
         for wi, (ws, we) in enumerate(weeks):
             week_range = list(range(ws, we + 1))
             # 本週是否完全在離職日之後?若是,跳過(整週鎖 OFF,無需規則)
@@ -695,6 +827,7 @@ def generate_schedule(
         # 目的:避免 solver 把 holiday 的 +1 彈性全擠到一週(例如 W2 塞 4 OFF)
         # 純硬約束(不用 only_enforce_if + assume_reg):若 INFEASIBLE 不會爆 unsat core 搜尋
         # bonus 是 model int var,solver 自行決定 holiday 要放哪一週(含 partial)
+        _grp_begin(f"離職者每週 OFF ≤ 2 天(+國定假日) — {nurse_name}")
         if _dep and "dep_bonus" not in DEBUG_SKIP:
             _hol = _dep.get("holiday_in_service", 0)
             _bonus_vars_m: list = []
@@ -714,6 +847,7 @@ def generate_schedule(
         # ── 硬規則 4：每週 D/E/N 至多兩種班別（絕對硬性，不放寬）
         # 例外日造成的第三種班種，由上方「允許班種限制」放寬自由格來讓路，
         # 使自由格自動收斂為「例外班種 + 其中一種原班別」，維持本規則恆為 <=2
+        _grp_end()
         for ws, we in weeks:
             has_D = model.new_bool_var(f"hasD_{m}_{ws}")
             has_E = model.new_bool_var(f"hasE_{m}_{ws}")
@@ -724,6 +858,7 @@ def generate_schedule(
             model.add(sum(b[m][t][1] for t in range(ws, we+1)) == 0).only_enforce_if(has_E.negated())
             model.add(sum(b[m][t][2] for t in range(ws, we+1)) >= 1).only_enforce_if(has_N)
             model.add(sum(b[m][t][2] for t in range(ws, we+1)) == 0).only_enforce_if(has_N.negated())
+            _grp_begin(f"每週最多 2 種班別 — {nurse_name}")
             if "rule4" not in DEBUG_SKIP:
                 model.add(has_D + has_E + has_N <= 2)
 
@@ -731,12 +866,14 @@ def generate_schedule(
         # 可選擴充(scheduling.include_la_in_consec 預設 True):LA 也算連續
         # 啟用時:連續「上班類+LA」≤ max_consec,一旦達到必須有真 OFF 斷開
         # 注意:啟用會讓 solver 變慢明顯。
+            _grp_end()
         _include_la_consec = bool(scheduling.get("include_la_in_consec", True))
         _hist_raw = hist_raw_by_nurse.get(uid, ["OFF"] * HISTORY_DAYS)
         def _is_hist_la(hist_idx: int) -> int:
             if 0 <= hist_idx < HISTORY_DAYS:
                 return 1 if _hist_raw[hist_idx] in LEAVE_ADJUST else 0
             return 0
+        _grp_begin(f"連續上班 ≤ {max_consec} 天 — {nurse_name}")
         if "consec" not in DEBUG_SKIP:
             for t in range(-max_consec, n - max_consec):
                 decision_terms = []
@@ -763,6 +900,8 @@ def generate_schedule(
 
         # ── 硬規則:全職每週期至少一次「連續 2 天 OFF」(可跨週但不跨週期,半職除外)
         # 定義 A:嚴格 OFF/半 (b[t][3]=1),LEAVE_ADJUST 天不算入配對
+        _grp_end()
+        _grp_begin(f"每週期至少一次連續 2 天 OFF — {nurse_name}")
         if not is_ht and "two_off" not in DEBUG_SKIP:
             _2off_pair_vars = []
             for t in range(n - 1):   # t+1 <= n-1,自動不跨週期
@@ -788,6 +927,7 @@ def generate_schedule(
         # ── 軟規則:全職應休天數 > 8 時,盡量安排一次「連續 target 天 OFF」
         # target = weekly_max_off_auto(自動休連續上限),中間含 LA 不算、離職者/半職跳過
         # target <= 2 時已被上面「連 2 OFF」硬規則涵蓋,跳過(避免重複)
+        _grp_end()
         _long_off_target = weekly_max_off_auto
         _no_long_off_pen = pen("NO_LONG_OFF_PENALTY", 1000)
         if (_no_long_off_pen > 0 and not is_ht and not _dep and off_days > 8
@@ -813,6 +953,7 @@ def generate_schedule(
         #    自動排班不再受此約束（自動排班若給首週末雙休沒有問題）。
 
         # ── 規則 7：連續 OFF 總天數上限（半職護理師跳過，因應休天數多）
+        _grp_begin(f"連續 OFF 總天數 ≤ {weekly_max_off_total} 天 — {nurse_name}")
         if not is_ht and "rule7" not in DEBUG_SKIP:
             for t in range(n - weekly_max_off_total):
                 if any((t + k) in leave_adjust_days_m for k in range(weekly_max_off_total + 1)):
@@ -833,6 +974,8 @@ def generate_schedule(
                 )
 
         # ── 規則 6：自動休連續天數上限（半職護理師跳過）
+        _grp_end()
+        _grp_begin(f"系統自動排的連續 OFF ≤ {weekly_max_off_auto} 天 — {nurse_name}")
         if not is_ht and "rule6" not in DEBUG_SKIP:
             for t in range(n - weekly_max_off_auto):
                 # 離職者:視窗跨 terminated_days → 跳過(視同連休既成事實,跟 rule7 一致)
@@ -846,6 +989,7 @@ def generate_schedule(
                 if len(auto_off_win) > weekly_max_off_auto:
                     model.add(sum(auto_off_win) <= weekly_max_off_auto)
 
+        _grp_end()
         leave_adjust_per_m[m] = leave_adjust_days_m
 
     # ── Bug 5 修正(2026-12): Symmetry breaking。同屬性且無預填/mentor/離職差異的護理師
@@ -914,6 +1058,8 @@ def generate_schedule(
             _common_shifts = _a_allowed & _b_allowed   # 兩人共同可排班種
             _si_letter_map = {"D":0, "E":1, "N":2}
             _common_si = [_si_letter_map[_s] for _s in _common_shifts if _s in _si_letter_map]
+            _grp_end()
+            _grp_begin(f"王不見王:{nurses[_ma].get('name')} × {nurses[_mb].get('name')} 不同天同班")
             for _t, _d in enumerate(cycle_dates):
                 if not (_ps <= _d <= _pe):
                     continue
@@ -934,6 +1080,7 @@ def generate_schedule(
         if _forbidden_pairs_list and _fp_applied == 0:
             _extra_rules_diag.append(f"⚠ 王不見王讀到 {len(_forbidden_pairs_list)} 條但 0 條套用成功(檢查 nurse_uid 是否正確)")
 
+    _grp_end()   # 結束最後一組王不見王
     # ── Feature #5 日期互斥(forbidden_date_pairs):兩組日期的 OFF 總和 ≤ 兩組相加/2
     # 格式:[{dates_a: ["2026-12-24","2026-12-25"], dates_b: ["2026-12-31","2027-01-01"],
     #        nurse_uids?: [uid...], label?: "過年禁雙"}]
@@ -1009,6 +1156,7 @@ def generate_schedule(
                 print(f"  [SKIP] {_uid} allowed_shifts={_allowed} 無有效 work si", flush=True)
                 continue
             _banned_si = {0, 1, 2} - _allowed_si
+            _grp_begin(f"{nurses[_mm].get('name') or _uid} {int(_s_date[5:7])}/{int(_s_date[8:10])}~{int(_e_date[5:7])}/{int(_e_date[8:10])} 班別限制只能上 {'/'.join(c for c in ('D','E','N') if SI[c] in _allowed_si)}")
             _cells_touched = 0
             _cells_skipped_locked = 0
             for _t, _d in enumerate(cycle_dates):
@@ -1023,6 +1171,7 @@ def generate_schedule(
                 # 同時記錄到 per-cell 禁班表,給後面 SA polish 用
                 _sr_banned_cells.setdefault((_mm, _t), set()).update(_banned_si)
                 _cells_touched += 1
+            _grp_end()
             _applied_count += 1
             _n_name = nurses[_mm].get("name") or _uid
             _allowed_codes = [c for c in ("D","E","N") if SI[c] in _allowed_si]
@@ -1275,6 +1424,11 @@ def generate_schedule(
         attr = nurses[m].get("attr") or "輪班DEN"
         fixed_si = FIXED_SHIFT_MAP.get(attr)
         la_set = leave_adjust_per_m.get(m, set())
+        # ★ 2026-12-18 bug fix:本迴圈原本沿用前一個迴圈殘留的 uid / is_ht / nurse_name(= 名單最後一人),
+        #   導致孤立日檢查範圍、半職判斷、規則標籤全用錯人(最後一人若是離職者,1/17 後孤立日全沒檢查)
+        uid = nurses[m]["uid"]
+        is_ht = bool(nurses[m].get("halftime", False))
+        nurse_name = nurses[m].get("name") or uid
 
         # ── 班次比例偏差懲罰（C-2）：班種差值法，±1 天彈性
         # 直接懲罰班種之間的差值，不依賴固定工作天數目標
@@ -1314,8 +1468,10 @@ def generate_schedule(
             hard_cap = _cap_days * (ra + rb)
             locked_diff = abs(locked_a * rb - locked_b * ra)
             hard_cap = max(hard_cap, locked_diff)
+            _grp_begin(f"班次比例硬上限(差 ≤ {hard_cap}) — {nurse_name}")
             model.add(diff_expr <= hard_cap)
             model.add(diff_expr >= -hard_cap)
+            _grp_end()
             # H14 雙月「軟」約束:超出時以 slack 罰,不 INFEASIBLE(方案 A:硬撐不住就盡力補)
             if _dual_cap > 0 and (prev_a > 0 or prev_b > 0):
                 prev_diff = prev_a * rb - prev_b * ra   # 常數
@@ -1672,8 +1828,10 @@ def generate_schedule(
     # 歷史預設為 0,但與 ISO_MAX_PER_NURSE(預設 2)邏輯衝突 — 改為 -1 讓 per-nurse H18 當真正把關
     _ISO_TOTAL_MAX = pen("ISOLATED_MAX_TOTAL", -1)
     if _ISO_TOTAL_MAX >= 0 and _all_iso_vars and "iso_total" not in DEBUG_SKIP:
-        model.add(sum(_all_iso_vars) <= _ISO_TOTAL_MAX)
         _lbl = "禁止任何孤立日" if _ISO_TOTAL_MAX == 0 else f"全體孤立日總數 ≤ {_ISO_TOTAL_MAX}"
+        _a_iso_total = model.new_bool_var("a_iso_total")
+        model.add(sum(_all_iso_vars) <= _ISO_TOTAL_MAX).only_enforce_if(_a_iso_total)
+        assume_reg.append((_a_iso_total, f"孤立日總數上限(全體 ≤ {_ISO_TOTAL_MAX})"))
         print(f"[ISO_LIMIT] 加硬上限:{_lbl}")
 
     model.minimize(sum(penalties))
@@ -1882,6 +2040,10 @@ def generate_schedule(
     # 一旦無解，可用 solver.sufficient_assumptions_for_infeasibility() 反查互相矛盾的規則。
     if assume_reg:
         model.add_assumptions([lit for lit, _ in assume_reg])
+
+    # ── 診斷模式:不做最佳化,直接找「最小衝突集合」後回傳(由一般模式排不出來時呼叫)
+    if explain:
+        return _explain_minimal_core(model, assume_reg, budget=pen_float("EXPLAIN_SECONDS", 60.0))
 
     # 保留一份「乾淨」模型(只含全部硬規則),給 SA 微調後做總檢查用。
     # 之後的 local re-solve 會在 model 上加「固定非熱點格」的約束,不能拿來驗證。
@@ -2394,6 +2556,21 @@ def generate_schedule(
         elif prefill_conflicts:
             # timeout 情境:只提示存在但不強調是主因
             detail += "\n\n💡 提示:以下預班有屬性衝突已由例外日機制處理,不是本次失敗主因;調整可讓班表更整齊:\n" + "\n".join(prefill_conflicts[:3]) + (f"\n(另有 {len(prefill_conflicts)-3} 項)" if len(prefill_conflicts) > 3 else "")
+
+        # ── 自動診斷:確定無解時,用診斷模式找出「最小衝突集合」並用白話放在最上面
+        if not explain and _truly_infeasible and os.getenv("EXPLAIN_DISABLED") != "1":
+            try:
+                _ex = generate_schedule(
+                    profile=profile, seed=seed, debug_skip=debug_skip,
+                    skip_locks_for=skip_locks_for, skip_cells=skip_cells,
+                    explain=1, body={}, current_user=current_user,
+                )
+                _card = _format_explain_card(_ex)
+                if _card:
+                    detail = _card + "\n\n────────────\n(以下為一般性檢查清單)\n" + detail
+            except Exception as _exe:
+                print(f"[EXPLAIN] 自動診斷失敗: {_exe}")
+                import traceback; traceback.print_exc()
 
         raise HTTPException(400, detail)
 
