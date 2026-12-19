@@ -49,11 +49,11 @@ def _build_matrix_excel(
     manual_keys: set[str],        # f"{uid}_{date}" → 人工預填（淡黃底）
     rest_codes: set[str] | None = None,          # 計入應休天數的班別（OFF、半）
     demand: dict[str, tuple[int, int, int]] | None = None,  # date → (需求D, 需求E, 需求N)
-    special_date_cols: set[str] | None = None,   # 特殊日期覆蓋 → 表頭標黃
+    special_date_cols: set[str] | None = None,   # 特殊日期覆蓋(上班人數異動)→ 只標底部 D/E/N 總數
     extra_v_keys: set[str] | None = None,        # f"{uid}_{date}" → 系統額外排的特休 V(淡紫底)
 ) -> io.BytesIO:
     """矩陣式班表：列=護理師、欄=日期；OFF 紅字；人工預填淡黃底；底部 D/E/N 每日統計；
-    右側 OFF 天數合計；人數不足當日統計標黃；特殊日期表頭標黃。"""
+    右側 OFF 天數合計；人數不足當日統計標黃；上班人數異動的日期只在底部 D/E/N 總數標淡綠。"""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = title
@@ -68,7 +68,7 @@ def _build_matrix_excel(
     fill_manual   = PatternFill("solid", fgColor="FFF9DB")   # 很淡的黃：人工預填
     fill_extra_v  = PatternFill("solid", fgColor="E9D5FF")   # 淡紫:系統額外排的特休 V(超過基本 OFF 配額)
     extra_v_keys = extra_v_keys or set()
-    fill_special  = PatternFill("solid", fgColor="FFF176")   # 特殊日期表頭：黃
+    fill_special  = PatternFill("solid", fgColor="B7E4C7")   # 上班人數異動(特殊日期):淡綠,只標底部 D/E/N 總數
     fill_short    = PatternFill("solid", fgColor="FFF176")   # 人數不足：黃
     red_font  = Font(color="FF0000", size=10)
     bold_font = Font(bold=True, size=10)
@@ -137,7 +137,7 @@ def _build_matrix_excel(
             c.font = bold_font
             c.alignment = center
             c.border = thin
-            c.fill = fill_special if ci in special_cols else (fill_weekend if ci in weekend_cols else fill_header)
+            c.fill = fill_weekend if ci in weekend_cols else fill_header
     # 右側統計欄表頭
     stat_headers = [(d_col, "D"), (e_col, "E"), (n_col, "N")]
     for w in range(NW):
@@ -168,8 +168,6 @@ def _build_matrix_excel(
                 cell.fill = fill_extra_v
             elif f"{nr['uid']}_{d_str}" in manual_keys and shift:
                 cell.fill = fill_manual
-            elif ci in special_cols:
-                cell.fill = fill_special
             elif ci in weekend_cols:
                 cell.fill = fill_weekend
         # 右側:D/E/N 天數(公式,班別 cell 改動時即時更新)
@@ -229,7 +227,11 @@ def _build_matrix_excel(
                 cnt_py = sum(1 for nr in nurse_rows
                              if not nr.get("is_trainee") and not nr.get("admin_staff")
                              and nr["shifts"].get(d_str) == sname)
-                if cnt_py < req:
+                if ci in special_cols:
+                    cell.fill = fill_special
+                    if cnt_py < req:            # 異動日又人數不足:保留淡綠底,數字改紅色粗體
+                        cell.font = Font(bold=True, color="FF0000", size=10)
+                elif cnt_py < req:
                     cell.fill = fill_short
                 elif ci in weekend_cols:
                     cell.fill = fill_weekend
@@ -257,6 +259,16 @@ def _build_matrix_excel(
         _lg2 = ws.cell(row=ri, column=2, value="V")
         _lg2.fill = fill_extra_v; _lg2.border = thin; _lg2.alignment = center
         ws.cell(row=ri, column=3, value="系統額外排的特休(超過基本 OFF 配額的休假)").font = norm_font
+    for _fill, _text in (
+        (fill_special, "上班人數有異動的日期(標在 D/E/N 總數;紅色粗體數字=人數不足)") if special_cols else (None, ""),
+        (fill_short, "當日人數不足(標在 D/E/N 總數)") if demand else (None, ""),
+    ):
+        if _fill is None:
+            continue
+        ri += 1
+        _lg = ws.cell(row=ri, column=2, value="")
+        _lg.fill = _fill; _lg.border = thin
+        ws.cell(row=ri, column=3, value=_text).font = norm_font
 
     buf = io.BytesIO()
     wb.save(buf)
