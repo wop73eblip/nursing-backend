@@ -145,6 +145,7 @@ def generate_schedule(
     skip_cells: str = "",         # 除錯:逗號分隔 uid:date,跳過這些特定格(用於細粒度 bisection)
     two_phase: int = 0,           # 1=兩階段求解(Phase1 找可行解 → Phase2 暖啟動優化),適合硬約束多卡 UNKNOWN 場景
     multi_seed: int = 0,          # 1=多種子並跑:兩個 seed 同時解(CPU 對半),留 objective 較低者
+    precheck: int = 0,            # 內部用:1=只跑預先檢查(健檢用),回傳 {critical, warning}
     explain: int = 0,             # 內部用:1=診斷模式(排不出來時自動呼叫),把預填/限制/各規則都變成可點名條件,回傳最小衝突集合
     body: dict = Body(default={}),   # 可選 body:{"hint_schedules": {uid: {date: shift}}} 供暖啟動
     current_user: dict = Depends(require_roles("admin", "superadmin", "dual")),
@@ -2034,6 +2035,307 @@ def generate_schedule(
                 msg = f"【連續2天OFF】{name} 已預填/確認狀況下,週期內找不到任何連續 2 天可為 OFF/半 的位置;將違反 H16(全職每週期至少連續 2 天 OFF)"
                 pre_conflicts.append(msg); print(f"[CONFLICT] {msg}")
 
+    # ── 預先檢查(健檢與生成失敗共用):只看「預班 + 規則」就能判斷一定排不出來的狀況,
+    #    用白話+數字說明原因。critical = 幾乎一定失敗;warning = 系統會讓路,但值得注意。
+    def _run_prechecks():
+        crit: list[str] = []
+        warn: list[str] = []
+        _wk = "一二三四五六日"
+        def _md(t):
+            d = cycle_dates[t]
+            return f"{int(d[5:7])}/{int(d[8:10])}({_wk[weekdays[t]]})"
+        def _nm(m):
+            return nurses[m].get("name") or nurses[m]["uid"]
+        _uid2m = {nurses[i]["uid"]: i for i in range(M)}
+        OFF_LIKE = ("OFF", "LA", "TERM")
+
+        # 每格狀態:None=空白 / D,E,N / ADMIN(行政班,視同 D 但不佔臨床人力) / OFF / LA(放假調整類) / TERM(離職後)
+        cell: dict = {}
+        raw: dict = {}
+        for m in range(M):
+            _u = nurses[m]["uid"]
+            _dp = dep_info.get(_u)
+            for t, d in enumerate(cycle_dates):
+                if _dp and t >= _dp["eff_days"]:
+                    cell[(m, t)] = "TERM"; continue
+                r = existing.get((_u, d))
+                sh = (r.get("shift") if r else None) or None
+                raw[(m, t)] = sh
+                if not sh:
+                    cell[(m, t)] = None
+                elif sh in ADMIN_SHIFTS:
+                    cell[(m, t)] = "ADMIN"
+                elif sh in LEAVE_ADJUST:
+                    cell[(m, t)] = "LA"
+                elif sh in REST_CODES or sh == "OFF":
+                    cell[(m, t)] = "OFF"
+                elif sh in ("D", "E", "N"):
+                    cell[(m, t)] = sh
+                else:
+                    cell[(m, t)] = None
+
+        # 班別限制(空白格才生效;預填優先)
+        restr: dict = {}
+        for r in _shift_restrictions_list:
+            mm = _uid2m.get(r.get("nurse_uid"))
+            s_, e_ = r.get("start_date"), r.get("end_date")
+            al = {x for x in (r.get("allowed_shifts") or []) if x in ("D", "E", "N")}
+            if mm is None or not s_ or not e_ or not al:
+                continue
+            for t, d in enumerate(cycle_dates):
+                if not (s_ <= d <= e_):
+                    continue
+                restr[(mm, t)] = restr.get((mm, t), {"D", "E", "N"}) & al
+                c = cell[(mm, t)]
+                cw = "D" if c == "ADMIN" else c
+                if cw in ("D", "E", "N") and cw not in al:
+                    warn.append(f"【班別限制 vs 預班】{_nm(mm)} {_md(t)} 預填 {raw.get((mm, t))},但班別限制這段只能上 {'/'.join(sorted(al))};系統以預班為準")
+
+        def poss(m, t, relax_fixed=False):
+            """這格「可能」排成哪些班(含 OFF)"""
+            c = cell[(m, t)]
+            if c in OFF_LIKE:
+                return {"OFF"}
+            if c == "ADMIN":
+                return {"D"}
+            if c in ("D", "E", "N"):
+                return {c}
+            attr = nurses[m].get("attr") or "輪班DEN"
+            if relax_fixed and attr in FIXED_SHIFT_MAP and FIX_MAX_DEVIATION > 0:
+                al = {"D", "E", "N"}
+            else:
+                al = set(SHIFT_ALLOWED.get(attr, ["D", "E", "N"]))
+            al &= restr.get((m, t), {"D", "E", "N"})
+            return al | {"OFF"}
+
+        _slack = max(0, pen("SLACK_MAX_PER_NURSE", 0))
+        def _off_need(m):
+            _u = nurses[m]["uid"]
+            la = sum(1 for t in range(n) if cell[(m, t)] == "LA")
+            if _u in dep_info:
+                return dep_info[_u]["min_off"], la, 0
+            od = part_off if nurses[m].get("halftime") else full_off
+            return max(0, min(od, n - la - 1)), la, _slack
+
+        # 1. 班次比例硬上限
+        _cap_days = pen("RATIO_CAP_DAYS", 5)
+        _pairs = {"輪班DE": [("D", "E")], "輪班DN": [("D", "N")], "輪班EN": [("E", "N")],
+                  "輪班DEN": [("D", "E"), ("D", "N")]}
+        _kp = {"輪班DE": "de", "輪班DN": "dn", "輪班EN": "en", "輪班DEN": "den"}
+        for m in range(M):
+            _u = nurses[m]["uid"]
+            attr = nurses[m].get("attr") or "輪班DEN"
+            if _u in dep_info or attr not in _pairs:
+                continue
+            letters = [L for L in ("D", "E", "N") if L in SHIFT_ALLOWED[attr]]
+            prs = _pairs[attr]
+            ov = ratio_overrides.get(_u, {})
+            def _rv(L, _ov=ov, _attr=attr):
+                v = _ov.get(L)
+                if v is None:
+                    v = ratio.get(f"{_kp[_attr]}_{L.lower()}")
+                return max(1, int(v) if v is not None else 1)
+            rat = {L: _rv(L) for L in letters}
+            lo = {L: 0 for L in ("D", "E", "N")}
+            hi = {L: 0 for L in ("D", "E", "N")}
+            forced_off = 0
+            work_possible = 0
+            for t in range(n):
+                c = cell[(m, t)]
+                if c == "OFF":
+                    forced_off += 1
+                p = poss(m, t)
+                w = p - {"OFF"}
+                if w:
+                    work_possible += 1
+                if len(p) == 1 and w:
+                    lo[next(iter(w))] += 1
+                for L in w:
+                    hi[L] += 1
+            od, la, sl = _off_need(m)
+            w_max = min(work_possible, n - la - max(od - sl, forced_off))
+            w_min = max(sum(lo.values()), w_max - 2)
+            if w_max <= 0:
+                continue
+
+            def _margin(cnt, rt):
+                mg = None
+                for a, b2 in prs:
+                    capv = max(_cap_days * (rt[a] + rt[b2]), abs(lo[a] * rt[b2] - lo[b2] * rt[a]))
+                    dv = abs(cnt[a] * rt[b2] - cnt[b2] * rt[a])
+                    x = (capv - dv) / (rt[a] + rt[b2])
+                    mg = x if mg is None else min(mg, x)
+                return mg
+
+            def _best(rt):
+                best = None
+                for W in range(w_min, w_max + 1):
+                    if len(letters) == 2:
+                        a, b2 = letters
+                        _extra = sum(lo[k] for k in ("D", "E", "N") if k not in letters)
+                        for va in range(lo[a], hi[a] + 1):
+                            vb = W - _extra - va
+                            if lo[b2] <= vb <= hi[b2]:
+                                mg = _margin({a: va, b2: vb, **{k: 0 for k in ("D", "E", "N") if k not in (a, b2)}}, rt)
+                                best = mg if best is None else max(best, mg)
+                    else:
+                        for va in range(lo["D"], hi["D"] + 1):
+                            for vb in range(lo["E"], hi["E"] + 1):
+                                vc = W - va - vb
+                                if lo["N"] <= vc <= hi["N"]:
+                                    mg = _margin({"D": va, "E": vb, "N": vc}, rt)
+                                    best = mg if best is None else max(best, mg)
+                return best
+
+            b0 = _best(rat)
+            if b0 is not None and b0 >= 0:
+                continue
+            # 找一組可行、餘裕最大的個人比例當建議
+            import itertools as _it
+            sugg, sugg_mg = None, None
+            for combo in _it.product(range(1, 5), repeat=len(letters)):
+                if math.gcd(*combo) != 1:
+                    continue
+                rt = dict(zip(letters, combo))
+                mg = _best(rt)
+                if mg is not None and mg >= 0 and (sugg_mg is None or mg > sugg_mg):
+                    sugg, sugg_mg = rt, mg
+            rng = "、".join(f"{L} 可上 {lo[L]}~{hi[L]} 天" for L in letters)
+            msg = (f"【班次比例】{_nm(m)}({attr})這期約要上 {w_min}~{w_max} 天班(以應休 {od} 天估算);"
+                   f"依預班與班別限制,{rng}。"
+                   f"但比例設定 {':'.join(letters)} = {':'.join(str(rat[L]) for L in letters)}"
+                   f"(最多只能偏差約 {_cap_days} 天),怎麼分配都超過上限 → 排不出來。")
+            if sugg:
+                msg += (f"建議:到「排班規則 → 輪班比例設定 → 個別護理師比例覆蓋」給她設 "
+                        f"{':'.join(letters)} = {':'.join(str(sugg[L]) for L in letters)},或調整她的班別限制/預班")
+            else:
+                msg += "建議:調整她的班別限制或預班(單靠改比例也排不進去)"
+            crit.append(msg)
+
+        # 2. 應休天數:預填上班太多,剩下的格子湊不到應休
+        for m in range(M):
+            od, la, sl = _off_need(m)
+            locked_work = sum(1 for t in range(n) if cell[(m, t)] in ("D", "E", "N", "ADMIN"))
+            room = sum(1 for t in range(n) if cell[(m, t)] not in ("D", "E", "N", "ADMIN", "LA", "TERM"))
+            need = od - sl
+            if room < need:
+                crit.append(f"【應休不足】{_nm(m)} 已預填上班 {locked_work} 天,剩下最多只能休 {room} 天,不夠應休 {need} 天;請把幾格上班改成空白或 OFF")
+            _u = nurses[m]["uid"]
+            if _u in _extra_off_uids and _u not in dep_info:
+                _nd = max(1, min(3, int(_extra_off_days_by_uid.get(_u, pen("EXTRA_OFF_MIN_DAYS", 1)))))
+                if room < od + _nd:
+                    crit.append(f"【多餘 OFF 名單】{_nm(m)} 要多休 {_nd} 天(共 {od + _nd} 天),但預填上班後最多只能休 {room} 天;請減少她的預填上班,或把她移出「多餘 OFF 分配」名單")
+
+        # 3. 每日各班人數 / leader
+        _clin = [m for m in range(M) if m not in trainee_set]
+        for t in range(n):
+            any_work = 0
+            for m in _clin:
+                if poss(m, t, True) - {"OFF"} and cell[(m, t)] != "ADMIN":
+                    any_work += 1
+            tot_req = day_d[t] + day_e[t] + day_n[t]
+            if any_work < tot_req:
+                crit.append(f"【人力不足】{_md(t)} 三班共需要 {tot_req} 人,但扣掉已預班休假/行政班後只剩 {any_work} 人能上班")
+            for si, L, req in ((0, "D", day_d[t]), (1, "E", day_e[t]), (2, "N", day_n[t])):
+                locked = [m for m in _clin if cell[(m, t)] == L]
+                if len(locked) > req:
+                    crit.append(f"【人數超標】{_md(t)} {L}班已預填 {len(locked)} 人({'、'.join(_nm(x) for x in locked)}),超過需求 {req} 人;請把其中 {len(locked) - req} 格改掉")
+                    continue
+                can = [m for m in _clin if cell[(m, t)] != "ADMIN" and L in poss(m, t, True)]
+                if len(can) < req:
+                    crit.append(f"【人力不足】{_md(t)} {L}班需要 {req} 人,但扣掉預班休假/其他班/班別限制/輪班屬性後只剩 {len(can)} 人能上")
+                if req <= 0:
+                    continue
+                cl = [x for x in _capable_leaders[si] if _level_active_on_day(x, t)]
+                if cl and not any(cell[(x, t)] != "ADMIN" and L in poss(x, t) for x in cl):
+                    crit.append(f"【leader 不足】{_md(t)} {L}班需要至少 1 位 leader,但能上 {L} 的 leader({'、'.join(_nm(x) for x in cl)})這天都已預班休假或其他班")
+                cs = [x for x in _capable_seconds[si] if _level_active_on_day(x, t)]
+                if len(cs) >= 2:
+                    tgt = min(2, req)
+                    av = [x for x in cs if cell[(x, t)] != "ADMIN" and L in poss(x, t)]
+                    if len(av) < tgt:
+                        crit.append(f"【資深人力不足】{_md(t)} {L}班需要至少 {tgt} 位 leader/second,但這天只剩 {len(av)} 位能上 {L}")
+
+        # 4. 孤立日(OFF-上班-OFF)已由預班固定,超過上限
+        for m in range(M):
+            is_ht_m = bool(nurses[m].get("halftime"))
+            cap_iso = pen("ISO_MAX_PER_NURSE_HT", 1) if is_ht_m else pen("ISO_MAX_PER_NURSE", 2)
+            if cap_iso < 0:
+                continue
+            _u = nurses[m]["uid"]
+            upper = (dep_info[_u]["eff_days"] - 1) if _u in dep_info else n - 1
+            hits = []
+            def _isoff(tt):
+                if tt < 0:
+                    return m in hist_si and hist_si[m][-1] == 3
+                return cell[(m, tt)] in OFF_LIKE
+            for t in range(0, upper):
+                if t == 0 and not (m in hist_si and hist_si[m][-1] == 3):
+                    continue
+                if cell[(m, t)] in ("D", "E", "N", "ADMIN") and _isoff(t - 1) and _isoff(t + 1):
+                    hits.append(_md(t))
+            if len(hits) > cap_iso:
+                _lim = "不可以有" if cap_iso == 0 else f"最多 {cap_iso} 個"
+                crit.append(f"【孤立日】{_nm(m)} 預班已排成「休-上班-休」{len(hits)} 處({'、'.join(hits)}),規則{_lim}孤立日;請調整其中的預班")
+
+        # 5. 日期互斥
+        _d2t = {d: t for t, d in enumerate(cycle_dates)}
+        for f in _forbidden_date_pairs_list:
+            ta = [_d2t[x] for x in (f.get("dates_a") or []) if x in _d2t]
+            tb = [_d2t[x] for x in (f.get("dates_b") or []) if x in _d2t]
+            if not ta or not tb:
+                continue
+            capf = (len(ta) + len(tb)) // 2
+            lbl = f.get("label") or "日期互斥"
+            tg = set(f.get("nurse_uids") or [])
+            for m in range(M):
+                if tg and nurses[m]["uid"] not in tg:
+                    continue
+                offs = [t for t in ta + tb if cell[(m, t)] in OFF_LIKE]
+                if len(offs) > capf:
+                    crit.append(f"【日期互斥】{_nm(m)}「{lbl}」兩組日期最多休 {capf} 天,但預班已休 {len(offs)} 天({'、'.join(_md(t) for t in sorted(offs))})")
+
+        # 6. 離職者最後上班日禁 E/N
+        for _u, _info in dep_info.items():
+            mm = _uid2m.get(_u)
+            tl = _info["term_date_idx"]
+            if mm is not None and 0 <= tl < n and cell[(mm, tl)] in ("E", "N"):
+                crit.append(f"【離職最後一天】{_nm(mm)} 最後上班日 {_md(tl)} 預填 {cell[(mm, tl)]},規則只能上 D 或休假")
+
+        # 7. 王不見王(兩人都預填時系統以預班為準)
+        for p in _forbidden_pairs_list:
+            ma, mb = _uid2m.get(p.get("a_uid")), _uid2m.get(p.get("b_uid"))
+            if ma is None or mb is None or ma == mb:
+                continue
+            ps = p.get("start_date") or cycle_dates[0]
+            pe = p.get("end_date") or cycle_dates[-1]
+            for t, d in enumerate(cycle_dates):
+                if ps <= d <= pe and cell[(ma, t)] in ("D", "E", "N") and cell[(ma, t)] == cell[(mb, t)]:
+                    warn.append(f"【王不見王】{_nm(ma)} 和 {_nm(mb)} {_md(t)} 都預填 {cell[(ma, t)]} 班;系統以預班為準")
+
+        # 8. 連續 OFF 超過上限(預班既成事實,系統會自動放寬)
+        for m in range(M):
+            if nurses[m].get("halftime"):
+                continue
+            run = 0
+            for t in range(n):
+                if cell[(m, t)] == "OFF":
+                    run += 1
+                    if run == weekly_max_off_total + 1:
+                        warn.append(f"【連續 OFF】{_nm(m)} 預班從 {_md(t - run + 1)} 起連休超過 {weekly_max_off_total} 天;系統會以預班為準自動放寬")
+                else:
+                    run = 0
+
+        # 既有診斷(反向班/連續上班/每週兩種班/一例一休/連休 2 天)也一起帶出;人數超標由上方較完整版本取代
+        for msg in pre_conflicts:
+            if not msg.startswith("【人數超標】"):
+                crit.append(msg)
+        return {"critical": crit, "warning": warn}
+
+    _precheck = _run_prechecks()
+    if precheck:
+        return _precheck
+
     # 注意：prefill_conflicts 是警告（已由例外日機制處理），不列入 INFEASIBLE 原因
 
     # 掛上 assumption 開關（全部設為真＝硬規則生效；presolve 會化簡掉，正常求解幾乎無額外開銷）。
@@ -2572,6 +2874,10 @@ def generate_schedule(
                 print(f"[EXPLAIN] 自動診斷失敗: {_exe}")
                 import traceback; traceback.print_exc()
 
+        if _precheck.get("critical"):
+            detail = ("🔎 預先檢查找到以下一定要先處理的問題(改掉後再生成):\n"
+                      + "\n".join(f"  • {x}" for x in _precheck["critical"])
+                      + "\n\n────────────\n" + detail)
         raise HTTPException(400, detail)
 
     # ── SA post-processing (Phase 1): swap 2 nurses same-day work shifts
@@ -3188,6 +3494,12 @@ class CommitScheduleBody(BaseModel):
     schedules: dict[str, dict[str, str]]   # {nurse_uid: {date: shift}}
     cycle_dates: list[str]
     overwrite_confirmed: bool = False
+
+
+@router.get("/schedule/precheck")
+def schedule_precheck(current_user: dict = Depends(require_roles("admin", "superadmin", "dual"))):
+    """健檢用:只跑預先檢查(不排班),回傳 {critical:[...], warning:[...]}"""
+    return generate_schedule(precheck=1, body={}, current_user=current_user)
 
 
 @router.post("/schedule/commit")
