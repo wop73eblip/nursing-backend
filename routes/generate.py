@@ -231,6 +231,12 @@ def generate_schedule(
     # 「多餘 OFF 絕對不能多給」名單(本期限定,管理者填):OFF 不超過應休、不排額外特休 V(硬規則)
     # 與「多餘 OFF 分配」名單衝突時以「不能多給」為準
     _no_extra_off_uids: set = set(rules.get("no_extra_off_this_cycle") or [])
+    # 「某天不要某班」(管理員填,硬規則):{uid: {date: ["OFF","D","E","N"]}}
+    # 只對空白格生效(已有預班/匯入的班以預班為準);不要 OFF = 當天要上班(也不排特休 V)
+    _avoid_map: dict = {}
+    for _au, _dm in (rules.get("avoid_shifts") or {}).items():
+        if isinstance(_dm, dict):
+            _avoid_map[_au] = {d: [c for c in (v or []) if c in ("OFF", "D", "E", "N")] for d, v in _dm.items()}
     _extra_off_uids -= _no_extra_off_uids
     # 診斷訊息:班別限制 / 王不見王 的套用情況,放進生成結果 warnings 讓使用者可見
     _extra_rules_diag: list[str] = []
@@ -1196,6 +1202,32 @@ def generate_schedule(
         if _shift_restrictions_list and _applied_count == 0:
             _extra_rules_diag.append(f"⚠ 班別限制讀到 {len(_shift_restrictions_list)} 條但 0 條套用成功(檢查 nurse_uid 與日期)")
 
+    # ── 某天不要某班(avoid_shifts):空白格禁掉指定班,每格一個可點名條件(排不出時診斷會說「X M/D 不要E」)
+    _avoid_applied = 0
+    if _avoid_map and "avoid" not in DEBUG_SKIP:
+        _uid_to_m_av = {nurses[_mm].get("uid"): _mm for _mm in range(M)}
+        _code_si = {"D": 0, "E": 1, "N": 2, "OFF": 3}
+        for _au, _dm in _avoid_map.items():
+            _mm = _uid_to_m_av.get(_au)
+            if _mm is None:
+                continue
+            _dep_av = dep_info.get(_au)
+            for _t, _d in enumerate(cycle_dates):
+                _codes = _dm.get(_d) or []
+                if not _codes:
+                    continue
+                if _dep_av and _t >= _dep_av["eff_days"]:
+                    continue
+                if (_au, _d) in existing and existing[(_au, _d)].get("shift"):
+                    continue   # 已有預班 → 以預班為準
+                _lbl = f"{nurses[_mm].get('name') or _au} {int(_d[5:7])}/{int(_d[8:10])} 不要{'、'.join(_codes)}"
+                _a_av = model.new_bool_var(f"a_avoid_{_mm}_{_t}")
+                for _c in _codes:
+                    model.add(b[_mm][_t][_code_si[_c]] == 0).only_enforce_if(_a_av)
+                assume_reg.append((_a_av, _lbl))
+                _avoid_applied += 1
+        print(f"[AVOID] 套用 {_avoid_applied} 格「不要某班」", flush=True)
+
     # ── 硬規則 1：每班每日剛好 req 人；S11/S12（每班至少 1 leader、至少 2 leader/second）為硬規則，人力不足時會 INFEASIBLE
     # 新人不算 leader/second 人力（H15）：與下方 S11/S12 constraint 排除新人一致
     leaders = [i for i, n in enumerate(nurses) if n.get("level") == "leader" and i not in trainee_set]
@@ -2115,7 +2147,27 @@ def generate_schedule(
             else:
                 al = set(SHIFT_ALLOWED.get(attr, ["D", "E", "N"]))
             al &= restr.get((m, t), {"D", "E", "N"})
-            return al | {"OFF"}
+            al = al | {"OFF"}
+            return al - set(avoid_of(m, t))
+
+        def avoid_of(m, t):
+            return (_avoid_map.get(nurses[m]["uid"]) or {}).get(cycle_dates[t]) or []
+
+        for m in range(M):
+            for t in range(n):
+                av = avoid_of(m, t)
+                if not av:
+                    continue
+                c = cell[(m, t)]
+                if c == "TERM":
+                    continue
+                if c is None:
+                    if not poss(m, t):
+                        crit.append(f"【不要某班】{_nm(m)} {_md(t)} 不要{'、'.join(av)},扣掉輪班屬性/班別限制後這天沒有任何班可以排;請少選一個")
+                else:
+                    cw = {"ADMIN": "D", "LA": "OFF"}.get(c, c)
+                    if cw in av:
+                        warn.append(f"【不要某班 vs 預班】{_nm(m)} {_md(t)} 設了不要{'、'.join(av)},但已預填 {raw.get((m, t))};系統以預班為準")
 
         _slack = max(0, pen("SLACK_MAX_PER_NURSE", 0))
         def _off_need(m):
@@ -2225,7 +2277,7 @@ def generate_schedule(
         for m in range(M):
             od, la, sl = _off_need(m)
             locked_work = sum(1 for t in range(n) if cell[(m, t)] in ("D", "E", "N", "ADMIN"))
-            room = sum(1 for t in range(n) if cell[(m, t)] not in ("D", "E", "N", "ADMIN", "LA", "TERM"))
+            room = sum(1 for t in range(n) if cell[(m, t)] not in ("D", "E", "N", "ADMIN", "LA", "TERM") and "OFF" in poss(m, t))
             need = od - sl
             if room < need:
                 crit.append(f"【應休不足】{_nm(m)} 已預填上班 {locked_work} 天,剩下最多只能休 {room} 天,不夠應休 {need} 天;請把幾格上班改成空白或 OFF")
