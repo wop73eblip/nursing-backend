@@ -118,7 +118,8 @@ def _build_matrix_excel(
     e_col = 4 + ND
     n_col = 5 + ND
     week_cols = [6 + ND + w for w in range(NW)]   # 每週 OFF 欄
-    last_col = 5 + ND + NW
+    total_off_col = 6 + ND + NW                    # 總 OFF 欄(只數 OFF)
+    last_col = total_off_col
 
     # 資深 uid 集合(仍用於某些檢查,如標黃判斷);third 層級已移除
     senior_uids = {nr["uid"] for nr in nurse_rows if nr.get("level") in ("leader", "second")}
@@ -142,6 +143,7 @@ def _build_matrix_excel(
     stat_headers = [(d_col, "D"), (e_col, "E"), (n_col, "N")]
     for w in range(NW):
         stat_headers.append((week_cols[w], f"{w+1}週OFF"))
+    stat_headers.append((total_off_col, "總OFF"))
     for col, label in stat_headers:
         h = ws.cell(row=1, column=col, value=label)
         ws.cell(row=2, column=col, value="")
@@ -183,6 +185,10 @@ def _build_matrix_excel(
                        f'+COUNTIF({_wa}{ri}:{_wb}{ri},"半")')
             c = ws.cell(row=ri, column=week_cols[w], value=formula)
             c.alignment = center; c.border = thin; c.font = bold_font
+        # 右側:總 OFF(整個週期,只數 OFF,不含半/V)
+        c = ws.cell(row=ri, column=total_off_col,
+                    value=f'=COUNTIF({_row_col_start}{ri}:{_row_col_end}{ri},"OFF")')
+        c.alignment = center; c.border = thin; c.font = bold_font
         ri += 1
 
     # ── 底部區塊①:D/E/N 資深人數(每日,公式) — 範圍 = 資深 group 的連續列
@@ -245,7 +251,7 @@ def _build_matrix_excel(
         ws.column_dimensions[openpyxl.utils.get_column_letter(ci)].width = 5.5
     for col in (d_col, e_col, n_col):
         ws.column_dimensions[openpyxl.utils.get_column_letter(col)].width = 6
-    for col in week_cols:
+    for col in week_cols + [total_off_col]:
         ws.column_dimensions[openpyxl.utils.get_column_letter(col)].width = 8
     ws.freeze_panes = "B3"
 
