@@ -136,6 +136,8 @@ def toggle_my_extra_off(
         return {"ok": True, "enabled": want_days > 0, "days": want_days}
     row = res.data[0]
     data = row.get("data") or {}
+    if want_days > 0 and uid in (data.get("no_extra_off_this_cycle") or []):
+        return {"ok": False, "message": "管理者已將你列入本期「多餘 OFF 不能多給」名單,無法申請多休"}
     cur_list = list(data.get("extra_off_this_cycle") or [])
     days_map = dict(data.get("extra_off_days_by_uid") or {})
     if want_days > 0:

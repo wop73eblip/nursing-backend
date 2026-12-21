@@ -228,6 +228,10 @@ def generate_schedule(
     _extra_off_uids: set = set(rules.get("extra_off_this_cycle") or [])
     # per-uid 想多休天數(問卷填的 N,範圍 1~3);沒條目的人預設走 EXTRA_OFF_MIN_DAYS
     _extra_off_days_by_uid: dict = dict(rules.get("extra_off_days_by_uid") or {})
+    # 「多餘 OFF 絕對不能多給」名單(本期限定,管理者填):OFF 不超過應休、不排額外特休 V(硬規則)
+    # 與「多餘 OFF 分配」名單衝突時以「不能多給」為準
+    _no_extra_off_uids: set = set(rules.get("no_extra_off_this_cycle") or [])
+    _extra_off_uids -= _no_extra_off_uids
     # 診斷訊息:班別限制 / 王不見王 的套用情況,放進生成結果 warnings 讓使用者可見
     _extra_rules_diag: list[str] = []
 
@@ -731,6 +735,11 @@ def generate_schedule(
             _over_off_pen = max(5, _over_off_pen // 100)
         penalties.append(over_off * _over_off_pen)
         over_off_vars.append((m, over_off))
+        # 「多餘 OFF 絕對不能多給」名單:OFF ≤ 應休天數、不排額外特休 V(額外 V ≤ over_off = 0)
+        if nurse.get("uid") in _no_extra_off_uids:
+            _a_nx = model.new_bool_var(f"a_no_extra_off_{m}")
+            model.add(over_off == 0).only_enforce_if(_a_nx)
+            assume_reg.append((_a_nx, f"多餘 OFF 不能多給(OFF ≤ {off_upper} 天) — {nurse_name}"))
 
         # ── H22 不足 8 天休時盡量一例一休:當 sum(free_off) ≤ 7(不含 LA)強制每週 OFF ≤ 2
         # 全職才套(半職應休本來就少,一例一休主要針對全職);離職者走 dep 專屬規則,跳過。
@@ -2225,6 +2234,15 @@ def generate_schedule(
                 _nd = max(1, min(3, int(_extra_off_days_by_uid.get(_u, pen("EXTRA_OFF_MIN_DAYS", 1)))))
                 if room < od + _nd:
                     crit.append(f"【多餘 OFF 名單】{_nm(m)} 要多休 {_nd} 天(共 {od + _nd} 天),但預填上班後最多只能休 {room} 天;請減少她的預填上班,或把她移出「多餘 OFF 分配」名單")
+
+        # 2b. 「多餘 OFF 不能多給」名單:預填的 OFF 已超過應休
+        for m in range(M):
+            if nurses[m]["uid"] not in _no_extra_off_uids:
+                continue
+            od, la, sl = _off_need(m)
+            pre_off = sum(1 for t in range(n) if cell[(m, t)] == "OFF")
+            if pre_off > od:
+                crit.append(f"【多餘 OFF 不能多給】{_nm(m)} 在「不能多給」名單,應休 {od} 天,但已預填 OFF {pre_off} 天;請把多的 {pre_off - od} 天 OFF 改掉,或把她移出名單")
 
         # 3. 每日各班人數 / leader
         _clin = [m for m in range(M) if m not in trainee_set]
