@@ -118,7 +118,7 @@ def _build_matrix_excel(
     e_col = 4 + ND
     n_col = 5 + ND
     week_cols = [6 + ND + w for w in range(NW)]   # 每週 OFF 欄
-    total_off_col = 6 + ND + NW                    # 總 OFF 欄(只數 OFF)
+    total_off_col = 6 + ND + NW                    # 總 OFF 欄(OFF+半)
     last_col = total_off_col
 
     # 資深 uid 集合(仍用於某些檢查,如標黃判斷);third 層級已移除
@@ -185,9 +185,10 @@ def _build_matrix_excel(
                        f'+COUNTIF({_wa}{ri}:{_wb}{ri},"半")')
             c = ws.cell(row=ri, column=week_cols[w], value=formula)
             c.alignment = center; c.border = thin; c.font = bold_font
-        # 右側:總 OFF(整個週期,只數 OFF,不含半/V)
+        # 右側:總 OFF(整個週期,OFF+半,不含 V;和每週 OFF 同算法)
         c = ws.cell(row=ri, column=total_off_col,
-                    value=f'=COUNTIF({_row_col_start}{ri}:{_row_col_end}{ri},"OFF")')
+                    value=f'=COUNTIF({_row_col_start}{ri}:{_row_col_end}{ri},"OFF")'
+                          f'+COUNTIF({_row_col_start}{ri}:{_row_col_end}{ri},"半")')
         c.alignment = center; c.border = thin; c.font = bold_font
         ri += 1
 
