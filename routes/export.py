@@ -293,40 +293,43 @@ def _build_matrix_excel(
     for col in week_cols + [total_off_col]:
         ws.column_dimensions[openpyxl.utils.get_column_letter(col)].width = 8
     ws.freeze_panes = "B3"
+    # 一打開就停在週期第一週:上週參考 7 欄捲到左邊,往左捲才看得到
+    if NR:
+        ws.sheet_view.pane.topLeftCell = f"{openpyxl.utils.get_column_letter(C0)}3"
 
     # 顏色說明
     ri += 1
-    _lg1 = ws.cell(row=ri, column=2, value="預填")
+    _lg1 = ws.cell(row=ri, column=C0, value="預填")
     _lg1.fill = fill_manual; _lg1.border = thin; _lg1.alignment = center
-    ws.cell(row=ri, column=3, value="待確認的預班(人工填寫,含請假)").font = norm_font
+    ws.cell(row=ri, column=C0 + 1, value="待確認的預班(人工填寫,含請假)").font = norm_font
     ri += 1
-    _lg0 = ws.cell(row=ri, column=2, value="預填")
+    _lg0 = ws.cell(row=ri, column=C0, value="預填")
     _lg0.fill = fill_confirmed; _lg0.border = thin; _lg0.alignment = center
-    ws.cell(row=ri, column=3, value="已確認的預班(人工填寫,含請假)").font = norm_font
+    ws.cell(row=ri, column=C0 + 1, value="已確認的預班(人工填寫,含請假)").font = norm_font
     if NR:
         ri += 1
-        _lgr = ws.cell(row=ri, column=2, value="參考")
+        _lgr = ws.cell(row=ri, column=C0, value="參考")
         _lgr.fill = fill_ref; _lgr.font = ref_font; _lgr.border = thin; _lgr.alignment = center
-        ws.cell(row=ri, column=3, value="上週參考(週期前 7 天,不計入右側及底部統計)").font = norm_font
+        ws.cell(row=ri, column=C0 + 1, value="上週參考(週期前 7 天,不計入右側及底部統計)").font = norm_font
     if extra_v_keys:
         ri += 1
-        _lg2 = ws.cell(row=ri, column=2, value="V")
+        _lg2 = ws.cell(row=ri, column=C0, value="V")
         _lg2.fill = fill_extra_v; _lg2.border = thin; _lg2.alignment = center
-        ws.cell(row=ri, column=3, value="系統額外排的特休(超過基本 OFF 配額的休假)").font = norm_font
+        ws.cell(row=ri, column=C0 + 1, value="系統額外排的特休(超過基本 OFF 配額的休假)").font = norm_font
     for _fill, _text in (
         (fill_special, "上班人數有異動的日期(標在 D/E/N 總數;紅色粗體數字=人數不足)") if special_cols else (None, ""),
     ):
         if _fill is None:
             continue
         ri += 1
-        _lg = ws.cell(row=ri, column=2, value="")
+        _lg = ws.cell(row=ri, column=C0, value="")
         _lg.fill = _fill; _lg.border = thin
-        ws.cell(row=ri, column=3, value=_text).font = norm_font
+        ws.cell(row=ri, column=C0 + 1, value=_text).font = norm_font
     if demand:
         ri += 1
-        _lg = ws.cell(row=ri, column=2, value="2")
+        _lg = ws.cell(row=ri, column=C0, value="2")
         _lg.font = Font(bold=True, color="FF0000", size=10); _lg.border = thin; _lg.alignment = center
-        ws.cell(row=ri, column=3, value="當日人數不足(標在 D/E/N 總數;紅色粗體數字=人數不足)").font = norm_font
+        ws.cell(row=ri, column=C0 + 1, value="當日人數不足(標在 D/E/N 總數;紅色粗體數字=人數不足)").font = norm_font
 
     buf = io.BytesIO()
     wb.save(buf)
