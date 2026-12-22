@@ -1233,7 +1233,7 @@ def generate_schedule(
     #   ① 預填 OFF/半 且是連續預約休假的第一天 ② 前一天是空白格(系統決定) ③ 此人能排 D 或 E(純 N 不套)
     _preoff_cells: list = []   # (m, t_prev, t_off)
     if bool(scheduling.get("preoff_no_n", True)) and "preoff" not in DEBUG_SKIP:
-        PREOFF_N_PENALTY = pen("PREOFF_N_PENALTY", 3000)
+        PREOFF_N_PENALTY = pen("PREOFF_N_PENALTY", 20000)
         for _mm in range(M):
             _uid_po = nurses[_mm].get("uid")
             _allowed_po = SHIFT_ALLOWED.get(nurses[_mm].get("attr") or "輪班DEN", WORK_SHIFTS)
