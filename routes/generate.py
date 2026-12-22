@@ -2429,6 +2429,51 @@ def generate_schedule(
 
     _precheck = _run_prechecks()
     if precheck:
+        # ── 深度檢查:逐條檢查沒有紅色時,直接問求解器「所有硬規則能不能同時成立」(不管班表好不好看)。
+        #   抓得到跨多人、多天的組合衝突(例:某人 OFF 用完被迫上班 + 白班資深名額 + 別人的休假上限)。
+        if not _precheck.get("critical") and os.getenv("PRECHECK_DEEP") != "0":
+            import time as _time_dc
+            _t_dc = _time_dc.time()
+            try:
+                model.clear_objective()
+            except AttributeError:
+                model.minimize(0)
+            try:
+                model.clear_hints()
+            except AttributeError:
+                pass
+            # 可點名的硬規則是「開關 + only_enforce_if」;一定要把開關全部打開,否則求解器會自己關掉衝突的規則
+            if assume_reg:
+                model.clear_assumptions()
+                model.add_assumptions([lit for lit, _ in assume_reg])
+            _dc_sec = pen_float("PRECHECK_DEEP_SECONDS", 30.0)
+            _dc = cp_model.CpSolver()
+            _dc.parameters.max_time_in_seconds = _dc_sec
+            _dc.parameters.num_workers = 8
+            _dc_st = _dc.solve(model)
+            print(f"[PRECHECK-DEEP] status={_dc.status_name(_dc_st)} {_time_dc.time() - _t_dc:.1f}s", flush=True)
+            if _dc_st == cp_model.INFEASIBLE:
+                _card = ""
+                if os.getenv("EXPLAIN_DISABLED") != "1":
+                    try:
+                        _ex = generate_schedule(explain=1, body={}, current_user=current_user)
+                        _card = _format_explain_card(_ex)
+                    except Exception as _exe:
+                        print(f"[PRECHECK-DEEP] 衝突分析失敗: {_exe}")
+                if _card:
+                    _lines = [l.strip() for l in _card.splitlines()
+                              if l.strip().startswith("•")]
+                    _precheck["critical"].append(
+                        "【組合衝突】單看每一格都沒問題,但下面這些條件合起來無法同時成立,"
+                        "改掉其中「任何一個」就能排出來:\n" + "\n".join("  " + l for l in _lines))
+                else:
+                    _precheck["critical"].append(
+                        "【組合衝突】所有硬規則合起來無法同時成立(一定會生成失敗),"
+                        "但這次沒能在時間內找出是哪幾條;請按一鍵生成,失敗訊息會列出原因")
+            elif _dc_st not in (cp_model.FEASIBLE, cp_model.OPTIMAL):
+                _precheck["warning"].append(
+                    f"【深度檢查】{int(_dc_sec)} 秒內沒能確定所有硬規則能否同時成立"
+                    "(不一定有問題,可直接試著生成)")
         return _precheck
 
     # 注意：prefill_conflicts 是警告（已由例外日機制處理），不列入 INFEASIBLE 原因
