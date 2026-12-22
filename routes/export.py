@@ -21,6 +21,24 @@ def _date_range(start_str: str, end_str: str) -> list[str]:
     return [(s + timedelta(days=i)).isoformat() for i in range((e - s).days + 1)]
 
 
+def _fetch_ref(start_str: str, halftime_uids: set[str] | None = None,
+               rest_codes: set[str] | None = None) -> tuple[list[str], dict[str, dict[str, str]]]:
+    """上週參考:週期前 7 天的日期與班別(和後台手動填寫頁前面灰色 7 欄相同)。"""
+    s = date_type.fromisoformat(start_str)
+    ref_dates = [(s - timedelta(days=7 - i)).isoformat() for i in range(7)]
+    res = supabase.table("shifts").select("nurse_uid, date, shift") \
+        .gte("date", ref_dates[0]).lte("date", ref_dates[-1]).execute()
+    ref: dict[str, dict[str, str]] = {}
+    for r in (res.data or []):
+        sh = r.get("shift")
+        if not sh:
+            continue
+        if halftime_uids and rest_codes and r["nurse_uid"] in halftime_uids and sh in rest_codes:
+            sh = "OFF"
+        ref.setdefault(r["nurse_uid"], {})[r["date"]] = sh
+    return ref_dates, ref
+
+
 def _make_border(thick=False):
     s = Side(style="medium" if thick else "thin", color="000000")
     return Border(left=s, right=s, top=s, bottom=s)
@@ -51,6 +69,9 @@ def _build_matrix_excel(
     demand: dict[str, tuple[int, int, int]] | None = None,  # date → (需求D, 需求E, 需求N)
     special_date_cols: set[str] | None = None,   # 特殊日期覆蓋(上班人數異動)→ 只標底部 D/E/N 總數
     extra_v_keys: set[str] | None = None,        # f"{uid}_{date}" → 系統額外排的特休 V(淡紫底)
+    confirmed_keys: set[str] | None = None,      # manual_keys 中「已確認」的格 → 淡藍底(其餘預填=待確認淡黃)
+    ref_dates: list[str] | None = None,          # 週期前 7 天(上週參考),放在週期日期前,很淡的灰,不計入任何統計
+    ref_shifts: dict[str, dict[str, str]] | None = None,  # {uid: {date: shift}} 上週參考的班別
 ) -> io.BytesIO:
     """矩陣式班表：列=護理師、欄=日期；OFF 紅字；人工預填淡黃底；底部 D/E/N 每日統計；
     右側 OFF 天數合計；人數不足當日統計標黃；上班人數異動的日期只在底部 D/E/N 總數標淡綠。"""
@@ -65,7 +86,16 @@ def _build_matrix_excel(
     center = Alignment(horizontal="center", vertical="center")
     fill_header   = PatternFill("solid", fgColor="D9EAF7")
     fill_weekend  = PatternFill("solid", fgColor="EDEDED")
-    fill_manual   = PatternFill("solid", fgColor="FFF9DB")   # 很淡的黃：人工預填
+    fill_manual   = PatternFill("solid", fgColor="FFF9DB")   # 很淡的黃：人工預填(待確認)
+    fill_confirmed = PatternFill("solid", fgColor="DDEBFF")  # 淡藍:人工預填(已確認)
+    confirmed_keys = confirmed_keys or set()
+    fill_ref      = PatternFill("solid", fgColor="FAFAFA")   # 上週參考:極淡灰底
+    fill_ref_hdr  = PatternFill("solid", fgColor="F3F4F6")
+    ref_font      = Font(size=10, color="B0B0B0")            # 上週參考:淡灰字
+    ref_dates = ref_dates or []
+    ref_shifts = ref_shifts or {}
+    NR = len(ref_dates)
+    C0 = 2 + NR                  # 週期第一天所在欄(前面是姓名 + 上週參考)
     fill_extra_v  = PatternFill("solid", fgColor="E9D5FF")   # 淡紫:系統額外排的特休 V(超過基本 OFF 配額)
     extra_v_keys = extra_v_keys or set()
     fill_special  = PatternFill("solid", fgColor="B7E4C7")   # 上班人數異動(特殊日期):淡綠,只標底部 D/E/N 總數
@@ -76,8 +106,8 @@ def _build_matrix_excel(
 
     ND = len(cycle_dates)
     date_objs = [date_type.fromisoformat(d) for d in cycle_dates]
-    weekend_cols = {ci for ci, d in enumerate(date_objs, 2) if d.weekday() >= 5}
-    special_cols = {ci for ci, d in enumerate(cycle_dates, 2) if d in special_date_cols}
+    weekend_cols = {ci for ci, d in enumerate(date_objs, C0) if d.weekday() >= 5}
+    special_cols = {ci for ci, d in enumerate(cycle_dates, C0) if d in special_date_cols}
 
     # 週切分（週一~週日，夾到週期內），用於每週 OFF 天數
     weekdays = [d.weekday() for d in date_objs]
@@ -113,12 +143,12 @@ def _build_matrix_excel(
         _ri_scan += 1
 
     # 右側統計欄位位置:班表後空一欄(gap_col),再接統計(符合用戶樣本)
-    gap_col = 2 + ND            # 空欄,不寫資料
-    d_col = 3 + ND
-    e_col = 4 + ND
-    n_col = 5 + ND
-    week_cols = [6 + ND + w for w in range(NW)]   # 每週 OFF 欄
-    total_off_col = 6 + ND + NW                    # 總 OFF 欄(OFF+半)
+    gap_col = C0 + ND           # 空欄,不寫資料
+    d_col = C0 + 1 + ND
+    e_col = C0 + 2 + ND
+    n_col = C0 + 3 + ND
+    week_cols = [C0 + 4 + ND + w for w in range(NW)]   # 每週 OFF 欄
+    total_off_col = C0 + 4 + ND + NW                    # 總 OFF 欄(OFF+半)
     last_col = total_off_col
 
     # 資深 uid 集合(仍用於某些檢查,如標黃判斷);third 層級已移除
@@ -131,7 +161,13 @@ def _build_matrix_excel(
     ws.cell(row=1, column=1).border = thin
     ws.cell(row=1, column=1).alignment = center
     ws.cell(row=2, column=1, value="").border = thin
-    for ci, d in enumerate(date_objs, 2):
+    for ci, d_str in enumerate(ref_dates, 2):
+        _d = date_type.fromisoformat(d_str)
+        c1 = ws.cell(row=1, column=ci, value=_d.day)
+        c2 = ws.cell(row=2, column=ci, value=dow_zh[_d.weekday()])
+        for c in (c1, c2):
+            c.font = ref_font; c.alignment = center; c.border = thin; c.fill = fill_ref_hdr
+    for ci, d in enumerate(date_objs, C0):
         c1 = ws.cell(row=1, column=ci, value=d.day)
         c2 = ws.cell(row=2, column=ci, value=dow_zh[d.weekday()])
         for c in (c1, c2):
@@ -153,23 +189,27 @@ def _build_matrix_excel(
 
     # 護理師列
     ri = 3
-    _row_col_start = openpyxl.utils.get_column_letter(2)        # B
-    _row_col_end   = openpyxl.utils.get_column_letter(1 + ND)   # 班表最後一欄
+    _row_col_start = openpyxl.utils.get_column_letter(C0)           # 週期第一欄
+    _row_col_end   = openpyxl.utils.get_column_letter(C0 - 1 + ND)  # 班表最後一欄
     for nr in nurse_rows:
         name_cell = ws.cell(row=ri, column=1, value=nr["name"])
         name_cell.font = norm_font
         name_cell.alignment = center
         name_cell.border = thin
-        for ci, d_str in enumerate(cycle_dates, 2):
+        for ci, d_str in enumerate(ref_dates, 2):
+            cell = ws.cell(row=ri, column=ci, value=ref_shifts.get(nr["uid"], {}).get(d_str, ""))
+            cell.alignment = center; cell.border = thin; cell.font = ref_font; cell.fill = fill_ref
+        for ci, d_str in enumerate(cycle_dates, C0):
             shift = nr["shifts"].get(d_str, "")
             cell = ws.cell(row=ri, column=ci, value=shift)
             cell.alignment = center
             cell.border = thin
             cell.font = red_font if shift == "OFF" else norm_font
-            if f"{nr['uid']}_{d_str}" in extra_v_keys and shift:
+            _k = f"{nr['uid']}_{d_str}"
+            if _k in extra_v_keys and shift:
                 cell.fill = fill_extra_v
-            elif f"{nr['uid']}_{d_str}" in manual_keys and shift:
-                cell.fill = fill_manual
+            elif _k in manual_keys and shift:
+                cell.fill = fill_confirmed if _k in confirmed_keys else fill_manual
             elif ci in weekend_cols:
                 cell.fill = fill_weekend
         # 右側:D/E/N 天數(公式,班別 cell 改動時即時更新)
@@ -179,8 +219,8 @@ def _build_matrix_excel(
             c.alignment = center; c.border = thin; c.font = bold_font
         # 右側:每週 OFF 天數(含「半」班 → COUNTIF(OFF)+COUNTIF(半))
         for w, (a, b) in enumerate(weeks):
-            _wa = openpyxl.utils.get_column_letter(2 + a)
-            _wb = openpyxl.utils.get_column_letter(2 + b)
+            _wa = openpyxl.utils.get_column_letter(C0 + a)
+            _wb = openpyxl.utils.get_column_letter(C0 + b)
             formula = (f'=COUNTIF({_wa}{ri}:{_wb}{ri},"OFF")'
                        f'+COUNTIF({_wa}{ri}:{_wb}{ri},"半")')
             c = ws.cell(row=ri, column=week_cols[w], value=formula)
@@ -198,7 +238,7 @@ def _build_matrix_excel(
     for sname in ("D", "E", "N"):
         label = ws.cell(row=ri, column=1, value=f"{sname} 資深")
         label.font = bold_font; label.alignment = center; label.border = thin; label.fill = fill_header
-        for ci, d_str in enumerate(cycle_dates, 2):
+        for ci, d_str in enumerate(cycle_dates, C0):
             if _senior_r:
                 _col = openpyxl.utils.get_column_letter(ci)
                 c = ws.cell(row=ri, column=ci,
@@ -220,7 +260,7 @@ def _build_matrix_excel(
     for si, sname in enumerate(("D", "E", "N")):
         label = ws.cell(row=ri, column=1, value=f"{sname} 總數")
         label.font = bold_font; label.alignment = center; label.border = thin
-        for ci, d_str in enumerate(cycle_dates, 2):
+        for ci, d_str in enumerate(cycle_dates, C0):
             if _total_start is not None:
                 _col = openpyxl.utils.get_column_letter(ci)
                 cell = ws.cell(row=ri, column=ci,
@@ -248,7 +288,7 @@ def _build_matrix_excel(
 
     # 欄寬
     ws.column_dimensions["A"].width = 12
-    for ci in range(2, 2 + ND):
+    for ci in range(2, C0 + ND):
         ws.column_dimensions[openpyxl.utils.get_column_letter(ci)].width = 5.5
     for col in (d_col, e_col, n_col):
         ws.column_dimensions[openpyxl.utils.get_column_letter(col)].width = 6
@@ -260,7 +300,16 @@ def _build_matrix_excel(
     ri += 1
     _lg1 = ws.cell(row=ri, column=2, value="預填")
     _lg1.fill = fill_manual; _lg1.border = thin; _lg1.alignment = center
-    ws.cell(row=ri, column=3, value="人工預填的班別(含請假)").font = norm_font
+    ws.cell(row=ri, column=3, value="待確認的預班(人工填寫,含請假)").font = norm_font
+    ri += 1
+    _lg0 = ws.cell(row=ri, column=2, value="預填")
+    _lg0.fill = fill_confirmed; _lg0.border = thin; _lg0.alignment = center
+    ws.cell(row=ri, column=3, value="已確認的預班(人工填寫,含請假)").font = norm_font
+    if NR:
+        ri += 1
+        _lgr = ws.cell(row=ri, column=2, value="參考")
+        _lgr.fill = fill_ref; _lgr.font = ref_font; _lgr.border = thin; _lgr.alignment = center
+        ws.cell(row=ri, column=3, value="上週參考(週期前 7 天,不計入右側及底部統計)").font = norm_font
     if extra_v_keys:
         ri += 1
         _lg2 = ws.cell(row=ri, column=2, value="V")
@@ -299,17 +348,20 @@ def export_preview(
 
     users_res = supabase.table("users").select("uid, name, level, is_trainee, admin_staff").in_("role", ["nurse", "dual"]).order("sort_order").execute()
 
-    shifts_res = supabase.table("shifts").select("nurse_uid, date, shift") \
+    shifts_res = supabase.table("shifts").select("nurse_uid, date, shift, confirmed") \
         .gte("date", start_str).lte("date", end_str).order("date").execute()
 
     cycle_dates = _date_range(start_str, end_str)
     shift_map: dict[str, dict[str, str]] = {}
     manual_keys: set[str] = set()
+    confirmed_keys: set[str] = set()
     for r in (shifts_res.data or []):
         if not r.get("shift"):
             continue
         shift_map.setdefault(r["nurse_uid"], {})[r["date"]] = r["shift"]
         manual_keys.add(f"{r['nurse_uid']}_{r['date']}")  # 預假匯出：全部都是人工填寫
+        if r.get("confirmed"):
+            confirmed_keys.add(f"{r['nurse_uid']}_{r['date']}")
     nurse_rows = [
         {
             "uid": u["uid"], "name": u["name"], "level": u.get("level"),
@@ -321,8 +373,10 @@ def export_preview(
     ]
 
     demand, special_cols = _compute_demand(rules, cycle_dates)
+    ref_dates, ref_shifts = _fetch_ref(start_str)
     buf = _build_matrix_excel("預假狀態", cycle_dates, nurse_rows, manual_keys,
-                              rest_codes=rest_codes, demand=demand, special_date_cols=special_cols)
+                              rest_codes=rest_codes, demand=demand, special_date_cols=special_cols,
+                              confirmed_keys=confirmed_keys, ref_dates=ref_dates, ref_shifts=ref_shifts)
     filename = f"預假狀態_{start_str}_{end_str}.xlsx"
     return StreamingResponse(
         buf,
@@ -352,19 +406,22 @@ def export_schedule(
 
     users_res = supabase.table("users").select("uid, name, level, is_trainee, admin_staff").in_("role", ["nurse", "dual"]).order("sort_order").execute()
 
-    shifts_res = supabase.table("shifts").select("nurse_uid, date, shift") \
+    shifts_res = supabase.table("shifts").select("nurse_uid, date, shift, confirmed") \
         .gte("date", start_str).lte("date", end_str).order("date").execute()
 
     cycle_dates = _date_range(start_str, end_str)
     shift_map: dict[str, dict[str, str]] = {}
     manual_keys: set[str] = set()
+    confirmed_keys: set[str] = set()
     extra_v_keys: set[str] = set()
     for r in (shifts_res.data or []):
         if not r.get("shift"):
             continue
         key = f"{r['nurse_uid']}_{r['date']}"
         if key not in generated_keys:
-            manual_keys.add(key)  # 人工預填（非系統生成）→ 淡黃底
+            manual_keys.add(key)  # 人工預填（非系統生成）→ 待確認淡黃 / 已確認淡藍
+            if r.get("confirmed"):
+                confirmed_keys.add(key)
         elif r["shift"] == "V":
             extra_v_keys.add(key)  # 系統生成格出現 V = 額外特休 → 淡紫底
         shift_map.setdefault(r["nurse_uid"], {})[r["date"]] = r["shift"]
@@ -379,9 +436,11 @@ def export_schedule(
     ]
 
     demand, special_cols = _compute_demand(rules, cycle_dates)
+    ref_dates, ref_shifts = _fetch_ref(start_str)
     buf = _build_matrix_excel("完整班表", cycle_dates, nurse_rows, manual_keys,
                               rest_codes=rest_codes, demand=demand, special_date_cols=special_cols,
-                              extra_v_keys=extra_v_keys)
+                              extra_v_keys=extra_v_keys, confirmed_keys=confirmed_keys,
+                              ref_dates=ref_dates, ref_shifts=ref_shifts)
     filename = f"完整班表_{start_str}_{end_str}.xlsx"
     return StreamingResponse(
         buf,
@@ -426,6 +485,10 @@ def export_temp(
         f"{r['nurse_uid']}_{r['date']}"
         for r in (existing_res.data or []) if r.get("shift")
     }
+    confirmed_keys = {
+        f"{r['nurse_uid']}_{r['date']}"
+        for r in (existing_res.data or []) if r.get("shift") and r.get("confirmed")
+    }
 
     shift_map: dict[str, dict[str, str]] = {}
     for uid, date_shifts in body.schedules.items():
@@ -452,9 +515,12 @@ def export_temp(
         f"{uid}_{d}" for uid, ds in body.schedules.items() for d, sh in ds.items()
         if sh == "V" and f"{uid}_{d}" not in manual_keys
     }
+    ref_dates, ref_shifts = _fetch_ref(start_str,
+                                       {u for u, h in uid_halftime.items() if h}, rest_codes)
     buf = _build_matrix_excel("暫時班表", body.cycle_dates, nurse_rows, manual_keys,
                               rest_codes=rest_codes, demand=demand, special_date_cols=special_cols,
-                              extra_v_keys=extra_v_keys)
+                              extra_v_keys=extra_v_keys, confirmed_keys=confirmed_keys,
+                              ref_dates=ref_dates, ref_shifts=ref_shifts)
     filename = f"暫時班表_{start_str}_{end_str}.xlsx"
     return StreamingResponse(
         buf,
