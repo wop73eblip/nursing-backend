@@ -99,7 +99,7 @@ def _build_matrix_excel(
     fill_extra_v  = PatternFill("solid", fgColor="E9D5FF")   # 淡紫:系統額外排的特休 V(超過基本 OFF 配額)
     extra_v_keys = extra_v_keys or set()
     fill_special  = PatternFill("solid", fgColor="B7E4C7")   # 上班人數異動(特殊日期):淡綠,只標底部 D/E/N 總數
-    fill_short    = PatternFill("solid", fgColor="FFF176")   # 人數不足：黃
+
     red_font  = Font(color="FF0000", size=10)
     bold_font = Font(bold=True, size=10)
     norm_font = Font(size=10)
@@ -274,12 +274,10 @@ def _build_matrix_excel(
                 cnt_py = sum(1 for nr in nurse_rows
                              if not nr.get("is_trainee") and not nr.get("admin_staff")
                              and nr["shifts"].get(d_str) == sname)
+                if cnt_py < req:                # 人數不足:數字改紅色粗體(不再用黃底)
+                    cell.font = Font(bold=True, color="FF0000", size=10)
                 if ci in special_cols:
                     cell.fill = fill_special
-                    if cnt_py < req:            # 異動日又人數不足:保留淡綠底,數字改紅色粗體
-                        cell.font = Font(bold=True, color="FF0000", size=10)
-                elif cnt_py < req:
-                    cell.fill = fill_short
                 elif ci in weekend_cols:
                     cell.fill = fill_weekend
             elif ci in weekend_cols:
@@ -317,7 +315,6 @@ def _build_matrix_excel(
         ws.cell(row=ri, column=3, value="系統額外排的特休(超過基本 OFF 配額的休假)").font = norm_font
     for _fill, _text in (
         (fill_special, "上班人數有異動的日期(標在 D/E/N 總數;紅色粗體數字=人數不足)") if special_cols else (None, ""),
-        (fill_short, "當日人數不足(標在 D/E/N 總數)") if demand else (None, ""),
     ):
         if _fill is None:
             continue
@@ -325,6 +322,11 @@ def _build_matrix_excel(
         _lg = ws.cell(row=ri, column=2, value="")
         _lg.fill = _fill; _lg.border = thin
         ws.cell(row=ri, column=3, value=_text).font = norm_font
+    if demand:
+        ri += 1
+        _lg = ws.cell(row=ri, column=2, value="2")
+        _lg.font = Font(bold=True, color="FF0000", size=10); _lg.border = thin; _lg.alignment = center
+        ws.cell(row=ri, column=3, value="當日人數不足(標在 D/E/N 總數;紅色粗體數字=人數不足)").font = norm_font
 
     buf = io.BytesIO()
     wb.save(buf)
