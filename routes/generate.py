@@ -1228,6 +1228,31 @@ def generate_schedule(
                 _avoid_applied += 1
         print(f"[AVOID] 套用 {_avoid_applied} 格「不要某班」", flush=True)
 
+    # ── 預約 OFF 前一天盡量不排 N(軟規則,scheduling.preoff_no_n 預設開)
+    #   大夜 N 跨到隔天早上,會吃掉預約 OFF 那天的 8 小時。只套用:
+    #   ① 預填 OFF/半 且是連續預約休假的第一天 ② 前一天是空白格(系統決定) ③ 此人能排 D 或 E(純 N 不套)
+    _preoff_cells: list = []   # (m, t_prev, t_off)
+    if bool(scheduling.get("preoff_no_n", True)) and "preoff" not in DEBUG_SKIP:
+        PREOFF_N_PENALTY = pen("PREOFF_N_PENALTY", 3000)
+        for _mm in range(M):
+            _uid_po = nurses[_mm].get("uid")
+            _allowed_po = SHIFT_ALLOWED.get(nurses[_mm].get("attr") or "輪班DEN", WORK_SHIFTS)
+            if not any(c in ("D", "E") for c in _allowed_po) or "N" not in _allowed_po:
+                continue
+            _dep_po = dep_info.get(_uid_po)
+            for _t in range(1, len(cycle_dates)):
+                if _dep_po and _t >= _dep_po["eff_days"]:
+                    break
+                _row = existing.get((_uid_po, cycle_dates[_t]))
+                if not _row or _row.get("shift") not in ("OFF", "半"):
+                    continue
+                _prev = existing.get((_uid_po, cycle_dates[_t - 1]))
+                if _prev and _prev.get("shift"):
+                    continue
+                penalties.append(PREOFF_N_PENALTY * b[_mm][_t - 1][2])
+                _preoff_cells.append((_mm, _t - 1, _t))
+        print(f"[PREOFF] 預約 OFF 前一天盡量不排 N:{len(_preoff_cells)} 格", flush=True)
+
     # ── 硬規則 1：每班每日剛好 req 人；S11/S12（每班至少 1 leader、至少 2 leader/second）為硬規則，人力不足時會 INFEASIBLE
     # 新人不算 leader/second 人力（H15）：與下方 S11/S12 constraint 排除新人一致
     leaders = [i for i, n in enumerate(nurses) if n.get("level") == "leader" and i not in trainee_set]
@@ -2980,6 +3005,15 @@ def generate_schedule(
                     # 第一天 lock:若 lock_first_day 且 t==0 且無 existing → 也不鎖(讓 SA 可動)
                     #   若有 existing 已由上一段涵蓋
             # ★ bug fix:shift_restrictions 格也鎖住,否則 SA 會把 CP-SAT 排好的 D 換成 attr 允許但限制禁的 E
+            # 「不要某班」與「預約 OFF 前一天」的格也鎖住:SA 的評分不認得這兩條,避免偷換
+            _extra_locked = 0
+            for (_mi, _t) in ([(_c[0], _c[1]) for _c in _preoff_cells]
+                              + [(_m2, _t2) for _m2 in range(M) for _t2, _d2 in enumerate(cycle_dates)
+                                 if (_avoid_map.get(nurses[_m2].get("uid")) or {}).get(_d2)]):
+                if (_mi, _t) not in _sa_fixed_cells:
+                    _sa_fixed_cells.add((_mi, _t)); _extra_locked += 1
+            if _extra_locked:
+                print(f"[SA] 不要某班/預約OFF前一天 鎖格 {_extra_locked} 格", flush=True)
             if _sr_banned_cells:
                 _sr_locked = 0
                 for (_mi, _t), _banned in _sr_banned_cells.items():
@@ -3290,6 +3324,18 @@ def generate_schedule(
                 )
             _extra_lines.append("──── 📊 實際多拿 OFF 前 5 名對照 ────\n      " + "\n      ".join(_cmp_lines))
         warnings.append("🎁 多餘 OFF 分配結果:\n  " + "\n  ".join(_extra_lines))
+    if _preoff_cells:
+        _po_bad = []
+        for (_mi, _tp, _to) in _preoff_cells:
+            _sc = schedules.get(nurses[_mi]["uid"]) or []
+            if _tp < len(_sc) and _sc[_tp] == "N":
+                _d = cycle_dates[_to]
+                _po_bad.append(f"{nurses[_mi].get('name')} {int(_d[5:7])}/{int(_d[8:10])}")
+        if _po_bad:
+            warnings.append("⚠ 預約 OFF 前一天仍排了 N(其他規則卡住無法避開,共 "
+                            f"{len(_po_bad)} 格):" + "、".join(_po_bad))
+        else:
+            warnings.append(f"ℹ 預約 OFF 前一天不排 N:{len(_preoff_cells)} 格全部避開")
     if rescued_warning:
         warnings.append("⚠ " + rescued_warning)
     _slack_groups: dict[int, list[str]] = {}
