@@ -879,11 +879,13 @@ def generate_schedule(
                 model.add(has_D + has_E + has_N <= 2)
 
         # ── 連續上班上限(H9):視窗 max_consec+1 天內,工作 (D/E/N) ≤ max_consec
-        # 可選擴充(scheduling.include_la_in_consec 預設 True):LA 也算連續
+        # LA(V/員/喪/病⋯)與系統額外 V 一律算連續(勞基法:只有例假/休息日能中斷)
         # 啟用時:連續「上班類+LA」≤ max_consec,一旦達到必須有真 OFF 斷開
         # 注意:啟用會讓 solver 變慢明顯。
             _grp_end()
-        _include_la_consec = bool(scheduling.get("include_la_in_consec", True))
+        # 2026-12-24 用戶規則(勞基法):只有例假/休息日(OFF/半)能中斷連續出勤;
+        # 特休 V、病假、喪假、延休⋯ 一律計入連續天數。固定開啟,不再提供關閉選項。
+        _include_la_consec = True
         _hist_raw = hist_raw_by_nurse.get(uid, ["OFF"] * HISTORY_DAYS)
         def _is_hist_la(hist_idx: int) -> int:
             if 0 <= hist_idx < HISTORY_DAYS:
@@ -908,6 +910,8 @@ def generate_schedule(
                             la_add += _is_hist_la(_tt + HISTORY_DAYS)
                         elif _tt in leave_adjust_days_m:
                             la_add += 1
+                        elif _tt in _ev_m:
+                            decision_terms.append(_ev_m[_tt])   # 系統排的額外特休 V 也計入
                 if decision_terms:
                     cap = max(0, max_consec - hist_sum - la_add)
                     model.add(sum(decision_terms) <= cap)
@@ -921,8 +925,7 @@ def generate_schedule(
         if not is_ht and "two_off" not in DEBUG_SKIP:
             _2off_pair_vars = []
             for t in range(n - 1):   # t+1 <= n-1,自動不跨週期
-                if t in leave_adjust_days_m or (t + 1) in leave_adjust_days_m:
-                    continue   # 含 LEAVE_ADJUST 天不算配對
+                # 2026-12-24:V/喪/員等放假類也算休假,可以湊連 2 休(鎖定格 b[3]=1)
                 iso2 = model.new_bool_var(f"twooff_{m}_{t}")
                 model.add(iso2 <= b[m][t][3])
                 model.add(iso2 <= b[m][t + 1][3])
@@ -953,9 +956,12 @@ def generate_schedule(
                 if any((t + k) in leave_adjust_days_m for k in range(_long_off_target)):
                     continue
                 _lo = model.new_bool_var(f"longoff_{m}_{t}")
-                for k in range(_long_off_target):
-                    model.add(_lo <= b[m][t + k][3])
-                model.add(_lo >= sum(b[m][t + k][3] for k in range(_long_off_target)) - (_long_off_target - 1))
+                # 只算真 OFF:系統額外特休 V 不算(2026-12-24)
+                _lo_terms = [b[m][t + k][3] - _ev_m[t + k] if (t + k) in _ev_m else b[m][t + k][3]
+                             for k in range(_long_off_target)]
+                for _term in _lo_terms:
+                    model.add(_lo <= _term)
+                model.add(_lo >= sum(_lo_terms) - (_long_off_target - 1))
                 _long_off_vars.append(_lo)
             if _long_off_vars:
                 _has_long_off = model.new_bool_var(f"has_long_off_{m}")
@@ -985,9 +991,10 @@ def generate_schedule(
                 if locked_off_in_win > weekly_max_off_total:
                     continue
                 model.add(
-                    sum(b[m][t + k][3] for k in range(weekly_max_off_total + 1))
+                    sum(b[m][t + k][3] - (_ev_m[t + k] if (t + k) in _ev_m else 0)
+                        for k in range(weekly_max_off_total + 1))
                     <= weekly_max_off_total
-                )
+                )   # 只算真 OFF:系統額外特休 V 不算(2026-12-24)
 
         # ── 規則 6：自動休連續天數上限（半職護理師跳過）
         _grp_end()
@@ -998,7 +1005,7 @@ def generate_schedule(
                 if any((t + k) in terminated_days_m for k in range(weekly_max_off_auto + 1)):
                     continue
                 auto_off_win = [
-                    b[m][t+k][3]
+                    (b[m][t+k][3] - _ev_m[t+k]) if (t+k) in _ev_m else b[m][t+k][3]   # 系統額外 V 不算(2026-12-24)
                     for k in range(weekly_max_off_auto + 1)
                     if (t+k) not in locked_off_days_m and (t+k) not in leave_adjust_days_m
                 ]
@@ -2012,8 +2019,8 @@ def generate_schedule(
                         pre_conflicts.append(msg); print(f"[CONFLICT] {msg}")
 
     # 診斷 5:連續上班預填超標(只掃本次週期內,不含歷史)
-    # 當 scheduling.include_la_in_consec = True 時,LA 也算入連續
-    _include_la_diag = bool(scheduling.get("include_la_in_consec", True))
+    # LA(V/員/喪/病⋯)一律算入連續
+    _include_la_diag = True   # 2026-12-24:固定計入(只有 OFF/半 能中斷連續出勤)
     if max_consec > 0 and "consec_diag" not in DEBUG_SKIP:
         if _include_la_diag:
             REST_SET = REST_CODES | {"OFF"}
@@ -3413,13 +3420,14 @@ def generate_schedule(
     anomalies: list[str] = []
     SHIFT_NAMES_DETECT = ["D", "E", "N", "OFF"]
     for mi, nurse in enumerate(nurses):
-        sched_m = [SHIFT_NAMES_DETECT[_xval(mi, t)] for t in range(n)]
+        sched_m = list(schedules.get(nurse["uid"]) or [SHIFT_NAMES_DETECT[_xval(mi, t)] for t in range(n)])
         nm = nurse.get("name") or nurse["uid"]
         prev_m = hist_raw_by_nurse.get(nurse["uid"], ["OFF"] * HISTORY_DAYS)
         combined = prev_m + sched_m
         consec = 0
         for ps in combined:
-            if ps not in REST_CODES and ps not in LEAVE_ADJUST and ps != "OFF":
+            # 只有 OFF/半(及離職後「-」)中斷;V/員/喪/病等放假類計入連續(2026-12-24)
+            if ps not in REST_CODES and ps not in ("OFF", "-", ""):
                 consec += 1
                 if consec > max_consec:
                     anomalies.append(f"⚠ {nm}：跨週連續上班超過 {max_consec} 天（含上週）")
