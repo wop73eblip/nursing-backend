@@ -1508,7 +1508,7 @@ def generate_schedule(
         # 直接懲罰班種之間的差值，不依賴固定工作天數目標
         # 當 off_slack 被啟用時工作天增加，差值約束仍能維持比例平衡
         # 另設硬上限：全職、半職每班種偏差皆 ≤ ±2 天（預填鎖定已超過時自動讓路）
-        DIST_PENALTY = int(pen("DIST_PENALTY", 900) * FAIR_MULT)
+        DIST_PENALTY = int(pen("DIST_PENALTY", 1000) * FAIR_MULT)
         _is_ht_m = bool(nurses[m].get("halftime"))
         _cap_days = pen("RATIO_CAP_DAYS", 5)   # H13 比例硬上限;env 可覆蓋(2 較嚴、4-5 較鬆)
         _locked_cnt = locked_si_counts_per_m.get(m, [0, 0, 0])
@@ -1557,7 +1557,7 @@ def generate_schedule(
                 # diff + prev_diff >= -dual_hard - under
                 model.add(diff_expr <=  dual_hard - prev_diff + _dual_over)
                 model.add(diff_expr >= -dual_hard - prev_diff - _dual_under)
-                _h14_pen = pen("H14_SOFT_PENALTY", 2500)
+                _h14_pen = pen("H14_SOFT_PENALTY", 3000)
                 if _h14_pen > 0:
                     penalties.append((_dual_over + _dual_under) * _h14_pen)
 
@@ -1579,7 +1579,7 @@ def generate_schedule(
             #   軟約束 |上期 s + 本期 s − 兩期目標| ≤ dual_cap,超出每天罰 H14_SOFT_PENALTY ×(本期比例和)
             # 例:盧玟均 上期 DE(1:2) D11 E8、本期 DN(1:2) 上 18 天 → 目標 37×1/3=12.3,±3 → 兩期 D 10~15 → 本期 D 0~4
             _common_shifts = _prev_shifts_present & _this_allowed_shifts
-            _h14_pen_c1 = pen("H14_SOFT_PENALTY", 2500)
+            _h14_pen_c1 = pen("H14_SOFT_PENALTY", 3000)
             _si_map = {"D":0, "E":1, "N":2}
             _b_map = {0: _total_d, 1: _total_e, 2: _total_nv}
             _prev_code = "".join(k for k in "DEN" if k in _prev_shifts_present)
@@ -3161,7 +3161,7 @@ def generate_schedule(
                 seg_pen=int(pen("SEGMENT_PENALTY", 5000) * SWITCH_MULT),
                 ultra_pen=int(pen("ULTRA_SHORT_BLOCK_PENALTY", 3000) * SWITCH_MULT),
                 short_pen=int(pen("SHORT_BLOCK_PENALTY", 800) * SWITCH_MULT),
-                dist_pen=int(pen("DIST_PENALTY", 900) * FAIR_MULT),
+                dist_pen=int(pen("DIST_PENALTY", 1000) * FAIR_MULT),
                 max_seconds=pen_float("SA_SECONDS", 30.0),
                 max_iter=pen("SA_MAX_ITER", 100000),
                 T0=pen_float("SA_T0", 10000.0),
