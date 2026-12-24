@@ -1572,36 +1572,46 @@ def generate_schedule(
         if _pc_raw[2] > 0: _prev_shifts_present.add("N")
         _cross_attr = bool(_prev_shifts_present - _this_allowed_shifts)
         if _cross_attr and _dual_cap > 0 and attr in ("輪班DE","輪班DN","輪班EN","輪班DEN"):
-            # 方案 C1:跨 attr 智慧補償 —— 對「共同班種」建「兩月加總目標」軟約束
-            # 上月 attr 未知 → 假設當時 attr 均勻分配(1:1 或 1:1:1),估「上月應有 s」
-            # 上月欠 s 天數 = 上月應有 s − 上月實際 s(正=欠,負=超)
-            # 本月 s 目標 = 本月應有 s + 上月欠 s
-            # 軟目標:|本月 s 天數 − target| ≤ dual_cap,超出以 H14_SOFT_PENALTY 罰
+            # 方案 C1(2026-12-24 用戶定案):跨 attr 補償 =「兩期合計目標 ± dual_cap」
+            # 只對兩期共同的班種 s:
+            #   兩期目標 = 上期上班天數 × 上期 s 比例 + 本期上班天數 × 本期 s 比例
+            #   (上期 attr 由上期出現的班種推回;比例讀個人覆蓋 > 全體設定;本期上班天數用決策變數)
+            #   軟約束 |上期 s + 本期 s − 兩期目標| ≤ dual_cap,超出每天罰 H14_SOFT_PENALTY ×(本期比例和)
+            # 例:盧玟均 上期 DE(1:2) D11 E8、本期 DN(1:2) 上 18 天 → 目標 37×1/3=12.3,±3 → 兩期 D 10~15 → 本期 D 0~4
             _common_shifts = _prev_shifts_present & _this_allowed_shifts
-            _prev_work_total = sum(_pc_raw)   # 上月總工作天數
-            _this_work_total = n - la_count   # 本月扣掉 LEAVE_ADJUST 的可上班天數估算(粗略)
-            _n_prev_shifts = max(1, len(_prev_shifts_present))
-            _n_this_shifts = max(1, len([s for s in _this_allowed_shifts if s in ("D","E","N")]))
             _h14_pen_c1 = pen("H14_SOFT_PENALTY", 2500)
             _si_map = {"D":0, "E":1, "N":2}
             _b_map = {0: _total_d, 1: _total_e, 2: _total_nv}
+            _prev_code = "".join(k for k in "DEN" if k in _prev_shifts_present)
+            _this_code = "".join(k for k in "DEN" if k in _this_allowed_shifts)
+            def _shares(code: str) -> dict:
+                if len(code) == 1:
+                    return {code: 1.0}
+                w = {k: _r(f"{code.lower()}_{k.lower()}", k) for k in code}
+                tot = sum(w.values())
+                return {k: w[k] / tot for k in code}
+            _sp = _shares(_prev_code)
+            _st_w = {k: _r(f"{_this_code.lower()}_{k.lower()}", k) for k in _this_code}
+            _st_den = sum(_st_w.values())
+            _prev_work_total = sum(_pc_raw)
+            _W_this = _total_d + _total_e + _total_nv
             if _common_shifts and _h14_pen_c1 > 0:
-                print(f"[H14-C1] {nurse_name} 跨 attr(上月{sorted(_prev_shifts_present)} → 本月 {attr}),對共同班種 {sorted(_common_shifts)} 做補償")
+                print(f"[H14-C1] {nurse_name} 跨 attr(上月 {_prev_code} → 本月 {attr}),對共同班種 {sorted(_common_shifts)} 做兩期合計補償")
+                _SC = 10 * _st_den   # 放大成整數尺度
                 for _s in sorted(_common_shifts):
                     _si = _si_map[_s]
-                    _prev_should = _prev_work_total / _n_prev_shifts
-                    _prev_deficit = _prev_should - _pc_raw[_si]  # 正=欠
-                    _this_should = _this_work_total / _n_this_shifts
-                    _target = int(round(_this_should + _prev_deficit))
-                    # 目標夾到 [0, this_work_total]
-                    _target = max(0, min(_this_work_total, _target))
-                    print(f"[H14-C1]   {_s}: 上月應{_prev_should:.1f}/實{_pc_raw[_si]} 欠{_prev_deficit:+.1f} → 本月目標{_target} (dual_cap={_dual_cap})")
-                    _c1_slack = model.new_int_var(0, n, f"c1_slack_{m}_{_s}")
-                    # 優化 #9:_c1_diff 原為別名 int_var,改用線性表達式(_target 是常數)
-                    _c1_diff_expr = _b_map[_si] - _target
-                    model.add(_c1_slack >= _c1_diff_expr - _dual_cap)
-                    model.add(_c1_slack >= -_c1_diff_expr - _dual_cap)
-                    penalties.append(_c1_slack * _h14_pen_c1)
+                    _prev_target = _prev_work_total * _sp.get(_s, 0.0)
+                    # expr/_SC = 上期 s + 本期 s − (上期目標 + 本期上班 × 本期比例) = 兩期偏差天數
+                    _const = int(round(_SC * (_pc_raw[_si] - _prev_target)))
+                    _expr = _SC * _b_map[_si] - 10 * _st_w[_s] * _W_this + _const
+                    _bound = _SC * _dual_cap
+                    _big = _SC * (n + _prev_work_total + 1)
+                    _c1_over = model.new_int_var(0, _big, f"c1_over_{m}_{_s}")
+                    _c1_under = model.new_int_var(0, _big, f"c1_under_{m}_{_s}")
+                    model.add(_expr <= _bound + _c1_over)
+                    model.add(_expr >= -_bound - _c1_under)
+                    penalties.append((_c1_over + _c1_under) * max(1, _h14_pen_c1 // 10))
+                    print(f"[H14-C1]   {_s}: 上月 {_pc_raw[_si]} 天(上月目標 {_prev_target:.1f}),本月比例 {_st_w[_s]}/{_st_den},兩期 ±{_dual_cap}")
             _pc = [0, 0, 0]   # 仍跳過 pair-based H14 避免疊加(C1 已補償)
         elif _cross_attr:
             print(f"[H14] {nurse_name} 跨 attr(上月{sorted(_prev_shifts_present)} vs 本月 attr={attr} 允許{sorted(_this_allowed_shifts)}),不套 H14")
