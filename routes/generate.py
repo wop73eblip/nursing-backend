@@ -1537,7 +1537,10 @@ def generate_schedule(
             dev  = model.new_int_var(0, n * max(ra, rb), f"pdev_{label}")
             model.add(dev >= diff_expr - tol)
             model.add(dev >= -diff_expr - tol)
-            penalties.append(dev * DIST_PENALTY)
+            # 單位正規化(2026-12-24 用戶定案):以比例較小的一項為 1,
+            # 每單位罰 ÷ min(ra, rb) → 每偏 1 天 = 罰值 × (ra+rb)/min(ra,rb)(例 2:3 = 2.5 單位、2:4 與 1:2 相同)
+            _unit_g = max(1, min(ra, rb))
+            penalties.append(dev * max(1, round(DIST_PENALTY / _unit_g)))
             # 單月硬上限（±cap_days 天,換算差值尺度）;鎖定既成事實已超過時讓路
             hard_cap = _cap_days * (ra + rb)
             locked_diff = abs(locked_a * rb - locked_b * ra)
@@ -1559,7 +1562,7 @@ def generate_schedule(
                 model.add(diff_expr >= -dual_hard - prev_diff - _dual_under)
                 _h14_pen = pen("H14_SOFT_PENALTY", 3000)
                 if _h14_pen > 0:
-                    penalties.append((_dual_over + _dual_under) * _h14_pen)
+                    penalties.append((_dual_over + _dual_under) * max(1, round(_h14_pen / _unit_g)))
 
         # 上週期各班種計數(供雙週期硬上限用)
         _pc_raw = _prev_cycle_counts.get(_uid_m, [0, 0, 0])
@@ -1610,7 +1613,8 @@ def generate_schedule(
                     _c1_under = model.new_int_var(0, _big, f"c1_under_{m}_{_s}")
                     model.add(_expr <= _bound + _c1_over)
                     model.add(_expr >= -_bound - _c1_under)
-                    penalties.append((_c1_over + _c1_under) * max(1, _h14_pen_c1 // 10))
+                    # 每偏 1 天 = 罰值 × 本期比例和 ÷ 本期最小比例(同 S4/H14 單位正規化)
+                    penalties.append((_c1_over + _c1_under) * max(1, round(_h14_pen_c1 / (10 * max(1, min(_st_w.values()))))))
                     print(f"[H14-C1]   {_s}: 上月 {_pc_raw[_si]} 天(上月目標 {_prev_target:.1f}),本月比例 {_st_w[_s]}/{_st_den},兩期 ±{_dual_cap}")
             _pc = [0, 0, 0]   # 仍跳過 pair-based H14 避免疊加(C1 已補償)
         elif _cross_attr:

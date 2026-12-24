@@ -164,7 +164,7 @@ def _dist_penalty_for_nurse(
         tol = ra + rb - 1
         diff = va * rb - vb * ra
         dev = max(0, abs(diff) - tol)
-        total += dev * dist_pen
+        total += dev * max(1, round(dist_pen / max(1, min(ra, rb))))   # 以比例較小的一項為 1(同 model)
     return total
 
 
