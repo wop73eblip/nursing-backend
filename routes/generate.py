@@ -1844,7 +1844,7 @@ def generate_schedule(
             min_sw = num_types - 1               # 必要換班數（2種班=1、DEN=2、固定班=0）
             max_gap = weekly_max_off_total       # Rule7 限制最大連續 OFF
             E = int(pen("EXCESS_SWITCH_PENALTY", 1500) * SWITCH_MULT)   # 多餘換班扣分（超過必要數的每次）
-            R = int(pen("DIRECT_SWITCH_PENALTY", 1000) * SWITCH_MULT)   # 沒休就換加扣（直接切換，必要或多餘皆計）
+            R = int(pen("DIRECT_SWITCH_PENALTY", 5000) * SWITCH_MULT)   # 沒休就換加扣（直接切換，必要或多餘皆計）
 
             all_sw_vars = []      # 每一次換班（含直接與隔OFF）
             direct_sw_vars = []   # 直接沒休就換（g=0）
@@ -3169,7 +3169,7 @@ def generate_schedule(
                 no_improve_limit=pen("SA_NO_IMPROVE", 20000),
                 seed=_used_seed,
                 direct_cap=_sa_direct_cap,
-                direct_pen=int(pen("DIRECT_SWITCH_PENALTY", 1000) * SWITCH_MULT),
+                direct_pen=int(pen("DIRECT_SWITCH_PENALTY", 5000) * SWITCH_MULT),
             )
             _sa_start = dict(_sa_assign)   # sa_polish 會原地改 assign,先留起點
             _sa_best, _sa_stats = sa_polish(_sa_assign, _sa_ctx, logger=print)
@@ -3523,7 +3523,7 @@ def generate_schedule(
         "LONG": pen("LONG_BLOCK_PENALTY", 800),         # 不乘 MULT(對齊 model)
         "ISO": pen("ISOLATED_WORK_PENALTY", 750),
         "EXCESS": int(pen("EXCESS_SWITCH_PENALTY", 1500) * SWITCH_MULT),
-        "DIRECT": int(pen("DIRECT_SWITCH_PENALTY", 1000) * SWITCH_MULT),
+        "DIRECT": int(pen("DIRECT_SWITCH_PENALTY", 5000) * SWITCH_MULT),
         "REV": int(pen("REVERSE_SWITCH_PENALTY", 450) * SWITCH_MULT),
     }
     person_quality: dict = {}
