@@ -10,6 +10,7 @@
 - 匯入 shifts + 備份/清除既有資料
 """
 import math, os
+import threading, uuid, time as _gtime
 from datetime import datetime, timedelta, date as date_type
 
 from fastapi import APIRouter, Depends, HTTPException, Body
@@ -134,6 +135,40 @@ class _ExplainModel(cp_model.CpModel):
         return c
 
 
+# ── 生成工作(號碼牌)機制:背景執行緒算,前端輪詢;一次只算一個,避免互搶 CPU ──
+_JOBS: dict = {}
+_JOB_RUN_LOCK = threading.Lock()
+_JOB_TLS = threading.local()
+
+
+def _job_register(_s):
+    """把目前在算的 solver 登記到工作上,取消時可以叫停"""
+    _j = getattr(_JOB_TLS, "job", None)
+    if _j is not None:
+        _j["solver"] = _s
+        if _j.get("cancel"):
+            try: _s.stop_search()
+            except Exception: pass
+
+
+def _job_check_cancel():
+    _j = getattr(_JOB_TLS, "job", None)
+    if _j is not None and _j.get("cancel"):
+        raise HTTPException(status_code=499, detail="已取消生成")
+
+
+def _cpu_info() -> str:
+    _q = ""
+    try:
+        with open("/sys/fs/cgroup/cpu.max") as _f:
+            _a, _b = _f.read().split()[:2]
+            if _a != "max":
+                _q = f" 配額≈{int(_a) / int(_b):.1f} 核"
+    except Exception:
+        pass
+    return f"os.cpu_count={os.cpu_count()}{_q}"
+
+
 @router.post("/schedule/generate")
 def generate_schedule(
     overwrite_confirmed: bool = False,
@@ -147,6 +182,7 @@ def generate_schedule(
     multi_seed: int = 0,          # 1=多種子並跑:兩個 seed 同時解(CPU 對半),留 objective 較低者
     precheck: int = 0,            # 內部用:1=只跑預先檢查(健檢用),回傳 {critical, warning}
     explain: int = 0,             # 內部用:1=診斷模式(排不出來時自動呼叫),把預填/限制/各規則都變成可點名條件,回傳最小衝突集合
+    solve_budget: float = 0,      # 求解時間預算(秒):0=同步請求預設 GEN_SOLVE_BUDGET;<0=背景工作預設 GEN_JOB_SOLVE_BUDGET
     body: dict = Body(default={}),   # 可選 body:{"hint_schedules": {uid: {date: shift}}} 供暖啟動
     current_user: dict = Depends(require_roles("admin", "superadmin", "dual")),
 ):
@@ -2613,6 +2649,7 @@ def generate_schedule(
             _s.parameters.randomize_search = True
         if seed is not None:
             _s.parameters.random_seed = seed
+        _job_register(_s)
         return _s
 
     # seed 挑選邏輯:
@@ -2643,6 +2680,12 @@ def generate_schedule(
     # 動機:原本單階段在硬約束多/預填密的場景會卡在搜尋可行解階段(UNKNOWN 120s)。
     # 兩階段把「找可行」和「找優化」切開,Phase 1 大幅降低 solver 剪枝負擔。
     # 失敗退回機制:Phase 1 若也找不到,直接進原有單階段邏輯(hint 沒設,等於沒影響)。
+    _t_solve0 = _gtime.time()
+    _budget = (float(solve_budget) if solve_budget and solve_budget > 0
+               else pen_float("GEN_JOB_SOLVE_BUDGET", 480.0) if solve_budget and solve_budget < 0
+               else pen_float("GEN_SOLVE_BUDGET", 200.0))
+    _solve_deadline = _t_solve0 + _budget
+    print(f"[SOLVE] 主機 {_cpu_info()}  求解預算={_budget:.0f}s", flush=True)
     if two_phase == 1:
         print(f"[TWO_PHASE] 啟用兩階段求解", flush=True)
         _p1_solver = cp_model.CpSolver()
@@ -2721,16 +2764,61 @@ def generate_schedule(
         status = solver.solve(model)
         print(f"[SOLVE] status={solver.status_name(status)}  wall_time={solver.wall_time:.1f}s")
 
-    # Fallback:任何 profile UNKNOWN 都自動輪替下一 seed(從 pool 挑一個不同的)
-    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        _tried = {_first_seed} | ({_second_seed} if _multi_seed_info else set())
-        _next_seed = next((s for s in _pool if s not in _tried), _first_seed)
-        if _next_seed != _first_seed:
-            print(f"[SOLVE FALLBACK] {profile} seed={_first_seed} 卡住,換 seed={_next_seed} 再試")
-            solver = _build_solver(seed=_next_seed)
-            _used_seed = _next_seed
-            status = solver.solve(model)
-            print(f"[SOLVE FALLBACK] status={solver.status_name(status)}  wall_time={solver.wall_time:.1f}s")
+    _job_check_cancel()
+    # ── 方法 1(2026-12-29):主解時限內沒找到 → 在預算內輪替「只求可行」短跑(每次換起點),
+    #    找到後拿它當起點、用剩餘時間做有目標的最佳化。弱主機上能否找到解很看起點運氣,多試幾次較穩。
+    _diag_preset = None
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE) and status != cp_model.INFEASIBLE:
+        _feas_model = model.clone()
+        try:
+            _feas_model.clear_objective()
+        except AttributeError:
+            _feas_model.minimize(0)
+        try:
+            _feas_model.clear_hints()
+        except AttributeError:
+            pass
+        _try_secs = pen_float("FEAS_TRY_SECONDS", 60.0)
+        _feas_seeds = [s for s in _pool if s != _used_seed] + [101, 202, 303, 404, 505, 606, 707, 808]
+        _k = 0
+        _fs = _fst = None
+        while _k < len(_feas_seeds) and _gtime.time() < _solve_deadline - 15:
+            _job_check_cancel()
+            _fs = cp_model.CpSolver()
+            _fs.parameters.max_time_in_seconds = max(10.0, min(_try_secs, _solve_deadline - _gtime.time()))
+            _fs.parameters.num_workers = pen("FEAS_TRY_WORKERS", 8)
+            _fs.parameters.random_seed = _feas_seeds[_k]
+            _job_register(_fs)
+            _fst = _fs.solve(_feas_model)
+            print(f"[FEAS-TRY] #{_k + 1} seed={_feas_seeds[_k]} status={_fs.status_name(_fst)} wall={_fs.wall_time:.1f}s", flush=True)
+            _k += 1
+            if _fst in (cp_model.OPTIMAL, cp_model.FEASIBLE, cp_model.INFEASIBLE):
+                break
+        _job_check_cancel()
+        if _fst in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            _improved = False
+            _left = _solve_deadline - _gtime.time()
+            if _left >= 20:
+                try:
+                    model.clear_hints()
+                except AttributeError:
+                    model.proto.solution_hint.Clear()
+                _sol = list(_fs.response_proto.solution)
+                model.proto.solution_hint.vars.extend(range(len(_sol)))
+                model.proto.solution_hint.values.extend(_sol)
+                _os = _build_solver(seed=_used_seed)
+                _os.parameters.max_time_in_seconds = _left
+                # 起點是「完整且合格」的班表 → 不可開 repair_hint(實測開了會 25 秒接不上起點;關掉約 12 秒接上)
+                _os.parameters.repair_hint = False
+                _ost = _os.solve(model)
+                print(f"[FEAS-IMPROVE] 以可行解為起點最佳化 status={_os.status_name(_ost)} wall={_os.wall_time:.1f}s", flush=True)
+                if _ost in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                    solver, status, _improved = _os, _ost, True
+            if not _improved:
+                _diag_preset = (_fs, _fst)
+        elif _fs is not None:
+            _diag_preset = (_fs, _fst)   # INFEASIBLE(可取衝突核心)或全部逾時(UNKNOWN)
+        _job_check_cancel()
     _main_obj = None
     _local_snapshot_fallback = None   # 保留變數但不再使用(改用 fresh solver 復原)
     _rescued_objective = None         # 保留變數但不再使用
@@ -2865,7 +2953,10 @@ def generate_schedule(
     diag_solver = None
     diag_status = None
     rescued_warning = None
-    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE) and assume_reg:
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE) and assume_reg and _diag_preset is not None:
+        diag_solver, diag_status = _diag_preset
+        print(f"[SOLVE-DIAG] 沿用可行性短跑結果 status={diag_solver.status_name(diag_status)}")
+    elif status not in (cp_model.OPTIMAL, cp_model.FEASIBLE) and assume_reg:
         try:
             # 移除 objective 讓 solver 只做可行性判定;新版 OR-Tools 用 clear_objective(),舊版 model.proto.ClearField
             _cleared = False
@@ -2884,19 +2975,19 @@ def generate_schedule(
                 # 最終 fallback:重設 minimize 為常數(等效清除)
                 model.minimize(0)
             diag_solver = cp_model.CpSolver()
-            diag_solver.parameters.max_time_in_seconds = float(os.getenv("DIAG_SOLVE_SECONDS", "180"))
+            diag_solver.parameters.max_time_in_seconds = max(30.0, min(float(os.getenv("DIAG_SOLVE_SECONDS", "180")), _solve_deadline - _gtime.time()))
             diag_solver.parameters.num_workers = 8
             diag_status = diag_solver.solve(model)
             print(f"[SOLVE-DIAG] status={diag_solver.status_name(diag_status)}  wall_time={diag_solver.wall_time:.1f}s")
         except Exception as _e:
             print(f"[SOLVE-DIAG] 診斷解失敗: {_e}")
-        if diag_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            solver = diag_solver
-            status = diag_status
-            rescued_warning = ("此版在時限內無法完成最佳化，改用「可行但未最佳化」的班表："
-                               "所有硬規則（含固定班／一例一休等）皆已滿足，但順班、公平、班次比例等軟目標未經優化，"
-                               "數據可能較差。可改選其他版本，或減少已確認/預班衝突後重試。")
-            print("[SOLVE-DIAG] 採用診斷可行解（救援）")
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE) and diag_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        solver = diag_solver
+        status = diag_status
+        rescued_warning = ("此版在時限內無法完成最佳化，改用「可行但未最佳化」的班表："
+                           "所有硬規則（含固定班／一例一休等）皆已滿足，但順班、公平、班次比例等軟目標未經優化，"
+                           "數據可能較差。可改選其他版本，或減少已確認/預班衝突後重試。")
+        print("[SOLVE-DIAG] 採用診斷可行解（救援）")
 
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         violations: list[str] = []
@@ -3735,6 +3826,87 @@ class CommitScheduleBody(BaseModel):
     schedules: dict[str, dict[str, str]]   # {nurse_uid: {date: shift}}
     cycle_dates: list[str]
     overwrite_confirmed: bool = False
+
+
+@router.post("/schedule/generate_job")
+def generate_job(
+    overwrite_confirmed: bool = False,
+    profile: str = "balanced",
+    seed: int = 0,
+    random_search: int = 0,
+    two_phase: int = 0,
+    multi_seed: int = 0,
+    body: dict = Body(default={}),
+    current_user: dict = Depends(require_roles("admin", "superadmin", "dual")),
+):
+    """方法 2(號碼牌):立刻回 job_id,背景慢慢算(不受 Railway 單一請求約 300 秒上限),前端輪詢結果"""
+    _now = _gtime.time()
+    for _k in [k for k, v in _JOBS.items() if _now - v.get("created", _now) > 3600]:
+        _JOBS.pop(_k, None)
+    _jid = uuid.uuid4().hex
+    _job = {"status": "queued", "profile": profile, "created": _now, "owner": current_user.get("sub"),
+            "cancel": False, "solver": None}
+    _JOBS[_jid] = _job
+
+    def _run():
+        with _JOB_RUN_LOCK:
+            if _job["cancel"]:
+                _job["status"] = "canceled"
+                return
+            _job["status"] = "running"
+            _job["started"] = _gtime.time()
+            _JOB_TLS.job = _job
+            try:
+                _job["result"] = generate_schedule(
+                    overwrite_confirmed=overwrite_confirmed, profile=profile, seed=seed,
+                    random_search=random_search, debug_skip="", skip_locks_for="", skip_cells="",
+                    two_phase=two_phase, multi_seed=multi_seed, precheck=0, explain=0,
+                    solve_budget=-1, body=body or {}, current_user=current_user)
+                _job["status"] = "done"
+            except HTTPException as _he:
+                _job["status"] = "canceled" if _he.status_code == 499 else "error"
+                _job["detail"] = _he.detail
+            except Exception as _e:
+                import traceback; traceback.print_exc()
+                _job["status"] = "error"
+                _job["detail"] = f"生成時發生錯誤:{_e}"
+            finally:
+                _JOB_TLS.job = None
+                _job["solver"] = None
+                _job["finished"] = _gtime.time()
+
+    threading.Thread(target=_run, daemon=True).start()
+    return {"job_id": _jid}
+
+
+@router.get("/schedule/generate_job/{job_id}")
+def generate_job_status(job_id: str, current_user: dict = Depends(require_roles("admin", "superadmin", "dual"))):
+    _job = _JOBS.get(job_id)
+    if not _job:
+        raise HTTPException(status_code=404, detail="找不到這個生成工作(可能後端重新啟動過),請重新生成")
+    _now = _gtime.time()
+    _out = {"status": _job["status"], "profile": _job.get("profile"),
+            "elapsed": round(_now - _job.get("started", _now), 1),
+            "queued_ahead": sum(1 for v in _JOBS.values() if v["status"] in ("queued", "running")
+                                and v.get("created", 0) < _job.get("created", 0))}
+    if _job["status"] == "done":
+        _out["result"] = _job.get("result")
+    elif _job["status"] in ("error", "canceled"):
+        _out["detail"] = _job.get("detail")
+    return _out
+
+
+@router.post("/schedule/generate_job/{job_id}/cancel")
+def generate_job_cancel(job_id: str, current_user: dict = Depends(require_roles("admin", "superadmin", "dual"))):
+    _job = _JOBS.get(job_id)
+    if not _job:
+        return {"ok": False}
+    _job["cancel"] = True
+    _s = _job.get("solver")
+    if _s is not None:
+        try: _s.stop_search()
+        except Exception: pass
+    return {"ok": True}
 
 
 @router.get("/schedule/precheck")
