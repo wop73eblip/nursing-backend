@@ -2475,8 +2475,9 @@ def generate_schedule(
             print(f"[PRECHECK-DEEP] status={_dc.status_name(_dc_st)} {_time_dc.time() - _t_dc:.1f}s", flush=True)
             _senior_explained = False
             if _dc_st == cp_model.INFEASIBLE:
-                # ── 資深人力缺口:其他硬規則都不動,只讓 H7/H8(leader、leader/second 人數)可以不成立,
-                #    求「最少幾個班湊不到」。放寬它就排得出來 → 直接給這張卡,不再列長串衝突清單。
+                # ── 資深人力缺口:其他硬規則都不動,只把 H7/H8(leader、leader/second 人數)拿掉,看排不排得出來。
+                #    排得出來 → 主因是資深人力不夠,直接給這張卡,不再列長串衝突清單。
+                #    (不算「缺幾班」:要最佳化才算得準,Railway 核心少、時間內常算不準,反而誤導)
                 _sen_lits = [(lit, lab) for lit, lab in assume_reg if "leader" in lab]
                 if _sen_lits:
                     try:
@@ -2484,41 +2485,23 @@ def generate_schedule(
                         _other = [lit for lit, lab in assume_reg if "leader" not in lab]
                         if _other:
                             model.add_assumptions(_other)
-                        model.maximize(sum(lit for lit, _ in _sen_lits))
                         _sg = cp_model.CpSolver()
-                        _sg.parameters.max_time_in_seconds = pen_float("PRECHECK_SENIOR_SECONDS", 120.0)
+                        _sg.parameters.max_time_in_seconds = pen_float("PRECHECK_SENIOR_SECONDS", 60.0)
                         _sg.parameters.num_workers = 8
                         _sg_st = _sg.solve(model)
-                        print(f"[PRECHECK-SENIOR] status={_sg.status_name(_sg_st)} obj={_sg.objective_value if _sg_st in (cp_model.FEASIBLE, cp_model.OPTIMAL) else None} bound={_sg.best_objective_bound} n={len(_sen_lits)} {_time_dc.time() - _t_dc:.1f}s", flush=True)
+                        print(f"[PRECHECK-SENIOR] status={_sg.status_name(_sg_st)} {_time_dc.time() - _t_dc:.1f}s", flush=True)
                         if _sg_st in (cp_model.FEASIBLE, cp_model.OPTIMAL):
-                            _short = [lab for lit, lab in _sen_lits if not _sg.boolean_value(lit)]
-                            if _short:
-                                _senior_explained = True
-                                def _fmt_sen(lab: str) -> str:
-                                    _sh, _, _d = lab.partition("—")
-                                    _d = _d.strip()
-                                    try:
-                                        _dd = date_type.fromisoformat(_d)
-                                        _d = f"{_dd.month}/{_dd.day}"
-                                    except Exception:
-                                        pass
-                                    _kind = "沒有 leader" if "至少1位leader" in _sh else "資深不足 2 位"
-                                    return f"{_d} {_sh.strip()[:3]}{_kind}"
-                                _opt = (_sg_st == cp_model.OPTIMAL)
-                                _n_txt = (f"{len(_short)} 個班" if _opt
-                                          else f"約 {len(_short)} 個班(時間內找到的最好結果,實際可能再少一些)")
-                                _promo = [f"{nx['name']}({int(nx['level_effective_from'][5:7])}/{int(nx['level_effective_from'][8:10])} 起)"
-                                          for nx in nurses
-                                          if nx.get("level_effective_from") and nx["level_effective_from"] > cycle_dates[0]
-                                          and nx.get("level") in ("leader", "second")]
-                                _msg = (f"【資深人力不足】其他規則都照舊的情況下,{_n_txt}湊不到 leader/second 人數(H7 每班 1 位 leader、H8 每班 2 位 leader/second)。"
-                                        f"這是好幾天加總起來不夠,單看每天的人數都夠。\n"
-                                        f"  • 系統試排最好的結果缺在:{'、'.join(_fmt_sen(l) for l in _short[:12])}{' 等' if len(_short) > 12 else ''}"
-                                        f"(缺的位置可以挪到別天,但總數差不多)")
-                                if _promo:
-                                    _msg += f"\n  • 升格日前不算資深:{'、'.join(_promo)};提前升格日是最直接的解法"
-                                _msg += "\n  • 也可以減少資深人員在這段期間的休假,或把部分 OFF 移到別週"
-                                _precheck["critical"].append(_msg)
+                            _senior_explained = True
+                            _promo = [f"{nx['name']}({int(nx['level_effective_from'][5:7])}/{int(nx['level_effective_from'][8:10])} 起)"
+                                      for nx in nurses
+                                      if nx.get("level_effective_from") and nx["level_effective_from"] > cycle_dates[0]
+                                      and nx.get("level") in ("leader", "second")]
+                            _msg = ("【資深人力不足】只要放寬 leader/second 人數(H7 每班 1 位 leader、H8 每班 2 位 leader/second)就排得出來,"
+                                    "代表主要卡在資深人力不夠。常見情況是好幾天加總起來不夠,單看每天的人數都夠。")
+                            if _promo:
+                                _msg += f"\n  • 升格日前不算資深:{'、'.join(_promo)};提前升格日是最直接的解法"
+                            _msg += "\n  • 也可以減少資深人員在這段期間的休假,或把部分 OFF 移到別週"
+                            _precheck["critical"].append(_msg)
                     except Exception as _sge:
                         print(f"[PRECHECK-SENIOR] 失敗: {_sge}")
             if _dc_st == cp_model.INFEASIBLE and not _senior_explained:
