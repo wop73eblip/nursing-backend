@@ -78,6 +78,8 @@ class SAContext:
     seed: int = 0
     # H21 沒休就換硬上限:m -> cap(-1 或缺 = 不限制;單班種/固定班已在呼叫端設 -1)
     direct_cap: dict = field(default_factory=dict)
+    # H28 沒休就換總數硬上限(全體):-1=不限;>=0 時保守處理 → 任何讓某人沒休就換次數變多的交換都不准
+    direct_total_cap: int = -1
     # S1 沒休就換扣分(每次)，讓 SA 評分跟 CP-SAT 目標一致，不會為了別的分數多製造沒休就換
     direct_pen: int = 0
 
@@ -288,11 +290,15 @@ def _swap_is_valid(
         # 連上限不變(因為 sa, sb 都是上班)
         # H21 沒休就換硬上限:換完超過上限、且比原本多 → 不准換
         cap = ctx.direct_cap.get(m, -1)
-        if cap is not None and cap >= 0:
+        _tot = ctx.direct_total_cap
+        if (cap is not None and cap >= 0) or (_tot is not None and _tot >= 0):
             h = len(hist)
             old_cnt = _direct_switch_count(hist, [assign[(m, tt)] for tt in range(ctx.n)])
             new_cnt = _direct_switch_count(hist, seq[h:])
-            if new_cnt > cap and new_cnt > old_cnt:
+            if cap is not None and cap >= 0 and new_cnt > cap and new_cnt > old_cnt:
+                return False
+            # H28 全體總數:只要比原本多就不准(總數不會變多,一定守得住)
+            if _tot is not None and _tot >= 0 and new_cnt > old_cnt:
                 return False
         return True
 

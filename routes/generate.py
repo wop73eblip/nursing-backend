@@ -1494,6 +1494,7 @@ def generate_schedule(
 
     # 收集全體孤立日 bool vars（供 ISOLATED_MAX_TOTAL 硬上限使用）
     _all_iso_vars: list = []
+    _all_dsw_vars: list = []   # 全體「沒休就換」變數(給 H28 總數硬上限)
     for m in range(M):
         attr = nurses[m].get("attr") or "輪班DEN"
         fixed_si = FIXED_SHIFT_MAP.get(attr)
@@ -1889,6 +1890,7 @@ def generate_schedule(
                 # 沒休就換：每次直接切換另加扣 R（必要或多餘皆計）
                 if direct_sw_vars:
                     penalties.append(sum(direct_sw_vars) * R)
+                    _all_dsw_vars.extend(direct_sw_vars)
                     # 硬上限：每人全週期「沒休就換」次數 ≤ DIRECT_SWITCH_HARD_CAP
                     # 語意對齊 ISO_MAX_PER_NURSE 等：-1=不限制；0=完全禁止；N>0=上限 N。
                     # 2026-12-18 用戶要求:離職者也要遵守(不再跳過)
@@ -1921,6 +1923,16 @@ def generate_schedule(
         model.add(sum(_all_iso_vars) <= _ISO_TOTAL_MAX).only_enforce_if(_a_iso_total)
         assume_reg.append((_a_iso_total, f"孤立日總數上限(全體 ≤ {_ISO_TOTAL_MAX})"))
         print(f"[ISO_LIMIT] 加硬上限:{_lbl}")
+
+    # ── H28 沒休就換總數硬上限(全體合計):-1 = 不限制;0 = 完全禁止;N>0 = 全單位合計 ≤ N 次(預設 0)
+    #    與 H21 每人上限並存,較嚴者生效
+    _DSW_TOTAL_MAX = pen("DIRECT_SWITCH_TOTAL_CAP", 0)
+    if _DSW_TOTAL_MAX >= 0 and _all_dsw_vars and "dsw_total" not in DEBUG_SKIP:
+        _a_dsw_total = model.new_bool_var("a_dsw_total")
+        model.add(sum(_all_dsw_vars) <= _DSW_TOTAL_MAX).only_enforce_if(_a_dsw_total)
+        assume_reg.append((_a_dsw_total, "禁止任何沒休就換(全體總數)" if _DSW_TOTAL_MAX == 0
+                           else f"沒休就換總數上限(全體 ≤ {_DSW_TOTAL_MAX} 次)"))
+        print(f"[DSW_TOTAL] 加硬上限:全體沒休就換 ≤ {_DSW_TOTAL_MAX}")
 
     model.minimize(sum(penalties))
 
@@ -2492,6 +2504,19 @@ def generate_schedule(
                         print(f"[PRECHECK-SENIOR] status={_sg.status_name(_sg_st)} {_time_dc.time() - _t_dc:.1f}s", flush=True)
                         if _sg_st in (cp_model.FEASIBLE, cp_model.OPTIMAL):
                             _senior_explained = True
+                            if os.getenv("PRECHECK_SENIOR_MEASURE") == "1":
+                                # 本機除錯用:量「最少幾個班湊不到」(要多核心才算得準,正式站不開)
+                                model.maximize(sum(lit for lit, _ in _sen_lits))
+                                _sm = cp_model.CpSolver()
+                                _sm.parameters.max_time_in_seconds = pen_float("PRECHECK_SENIOR_MEASURE_SECONDS", 180.0)
+                                _sm.parameters.num_workers = 8
+                                _sm_st = _sm.solve(model)
+                                if _sm_st in (cp_model.FEASIBLE, cp_model.OPTIMAL):
+                                    _miss = [lab for lit, lab in _sen_lits if not _sm.boolean_value(lit)]
+                                    print(f"[SENIOR-MEASURE] status={_sm.status_name(_sm_st)} 缺 {len(_miss)} 班 "
+                                          f"(下限 {max(0, len(_sen_lits) - int(_sm.best_objective_bound + 1e-6))})", flush=True)
+                                    for _lab in _miss:
+                                        print(f"[SENIOR-MEASURE]   {_lab}", flush=True)
                             _promo = [f"{nx['name']}({int(nx['level_effective_from'][5:7])}/{int(nx['level_effective_from'][8:10])} 起)"
                                       for nx in nurses
                                       if nx.get("level_effective_from") and nx["level_effective_from"] > cycle_dates[0]
@@ -3205,6 +3230,7 @@ def generate_schedule(
                 no_improve_limit=pen("SA_NO_IMPROVE", 20000),
                 seed=_used_seed,
                 direct_cap=_sa_direct_cap,
+                direct_total_cap=pen("DIRECT_SWITCH_TOTAL_CAP", 0),
                 direct_pen=int(pen("DIRECT_SWITCH_PENALTY", 5000) * SWITCH_MULT),
             )
             _sa_start = dict(_sa_assign)   # sa_polish 會原地改 assign,先留起點
