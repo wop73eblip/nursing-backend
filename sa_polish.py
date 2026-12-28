@@ -72,6 +72,8 @@ class SAContext:
     T0: float = 10000.0
     cooling: float = 0.9995
     no_improve_limit: int = 20000
+    # 升格日:m -> 第一個算 leader/second 的 day index(未列出 = 整期生效);該日前視為 member
+    level_from_t: dict = field(default_factory=dict)
     # RNG seed
     seed: int = 0
     # H21 沒休就換硬上限:m -> cap(-1 或缺 = 不限制;單班種/固定班已在呼叫端設 -1)
@@ -236,6 +238,17 @@ def _weekly_shift_types_ok(assign_m: list[int], ws: int, we: int) -> bool:
     return len(types) <= 2
 
 
+def _ldr_on(ctx: "SAContext", m: int, t: int) -> bool:
+    """m 在 day t 是否算 leader(考慮升格日)。"""
+    return ctx.is_leader.get(m, False) and t >= ctx.level_from_t.get(m, 0)
+
+
+def _sen_on(ctx: "SAContext", m: int, t: int, si: int) -> bool:
+    """m 在 day t 的 si 班是否算資深 leader/second(考慮升格日)。"""
+    _mp = ctx.is_leader_or_second_d if si == 0 else ctx.is_leader_or_second_en
+    return _mp.get(m, False) and t >= ctx.level_from_t.get(m, 0)
+
+
 def _swap_is_valid(
     assign: dict, ctx: SAContext,
     a: int, b: int, t: int,
@@ -316,10 +329,10 @@ def _swap_is_valid(
     #   若 is_leader(a) True 且 is_leader(b) False → sa 少 1 leader、sb 多 1 leader
     def _is_senior_for_si(m: int, si_q: int) -> bool:
         # D/E/N 統一用 leader+second(third 層級已移除)
-        return ctx.is_leader_or_second_d.get(m, False)
+        return _sen_on(ctx, m, t, si_q)
 
-    a_is_ldr = ctx.is_leader.get(a, False)
-    b_is_ldr = ctx.is_leader.get(b, False)
+    a_is_ldr = _ldr_on(ctx, a, t)
+    b_is_ldr = _ldr_on(ctx, b, t)
 
     delta_ldr_sa = (-1 if a_is_ldr else 0) + (1 if b_is_ldr else 0)
     delta_ldr_sb = (1 if a_is_ldr else 0) + (-1 if b_is_ldr else 0)
@@ -388,11 +401,10 @@ def sa_polish(assign: dict[tuple[int, int], int], ctx: SAContext,
                     continue
                 if assign[(m, t)] != si:
                     continue
-                if ctx.is_leader.get(m, False):
+                if _ldr_on(ctx, m, t):
                     l_c += 1
-                # second_cnt 依班別算:si=0 用 _d,si=1/2 用 _en
-                _senior_map = ctx.is_leader_or_second_d if si == 0 else ctx.is_leader_or_second_en
-                if _senior_map.get(m, False):
+                # second_cnt 依班別算(含升格日判斷)
+                if _sen_on(ctx, m, t, si):
                     s_c += 1
             leader_cnt[(t, si)] = l_c
             second_cnt[(t, si)] = s_c
@@ -471,13 +483,11 @@ def sa_polish(assign: dict[tuple[int, int], int], ctx: SAContext,
             assign[(a, t)] = sb
             assign[(b, t)] = sa
             # 更新 leader/second cache
-            a_is_ldr = ctx.is_leader.get(a, False)
-            b_is_ldr = ctx.is_leader.get(b, False)
-            # sa / sb 班的「資深」定義可能不同
-            _sa_sm = ctx.is_leader_or_second_d if sa == 0 else ctx.is_leader_or_second_en
-            _sb_sm = ctx.is_leader_or_second_d if sb == 0 else ctx.is_leader_or_second_en
-            a_is_ls_sa = _sa_sm.get(a, False); b_is_ls_sa = _sa_sm.get(b, False)
-            a_is_ls_sb = _sb_sm.get(a, False); b_is_ls_sb = _sb_sm.get(b, False)
+            a_is_ldr = _ldr_on(ctx, a, t)
+            b_is_ldr = _ldr_on(ctx, b, t)
+            # sa / sb 班的「資深」(含升格日判斷)
+            a_is_ls_sa = _sen_on(ctx, a, t, sa); b_is_ls_sa = _sen_on(ctx, b, t, sa)
+            a_is_ls_sb = _sen_on(ctx, a, t, sb); b_is_ls_sb = _sen_on(ctx, b, t, sb)
             leader_cnt[(t, sa)] += (-1 if a_is_ldr else 0) + (1 if b_is_ldr else 0)
             leader_cnt[(t, sb)] += (1 if a_is_ldr else 0) + (-1 if b_is_ldr else 0)
             second_cnt[(t, sa)] += (-1 if a_is_ls_sa else 0) + (1 if b_is_ls_sa else 0)

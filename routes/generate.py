@@ -309,7 +309,7 @@ def generate_schedule(
     # ── 讀取護理師（排除行政人員：可預班但不參與生成）
     try:
         nurses_res = supabase.table("users").select(
-            "uid, name, attr, halftime, level, admin_staff, is_trainee, mentor_uid, terminated_at"
+            "uid, name, attr, halftime, level, admin_staff, is_trainee, mentor_uid, terminated_at, level_effective_from"
         ).in_("role", ["nurse", "dual"]).order("sort_order").execute()
     except Exception:
         # 老 schema 沒有 terminated_at
@@ -3152,6 +3152,7 @@ def generate_schedule(
                 is_leader=_sa_is_leader,
                 is_leader_or_second_d=_sa_is_ls_d,
                 is_leader_or_second_en=_sa_is_ls_en,
+                level_from_t={_m: next((_t for _t in range(n) if _level_active_on_day(_m, _t)), n) for _m in range(M) if nurses[_m].get("level_effective_from")},
                 allowed_si=_sa_allowed_si,
                 dev_cap_rot=_sa_dev_cap,
                 fixed_si=_sa_fixed_si,
@@ -3454,7 +3455,7 @@ def generate_schedule(
         for si, req, sh in [(0, day_d[t], "D"), (1, day_e[t], "E"), (2, day_n[t], "N")]:
             if req == 0:
                 continue
-            if not any(solver.value(b[li][t][si]) for li in leader_indices):
+            if not any(solver.value(b[li][t][si]) for li in leader_indices if _level_active_on_day(li, t)):
                 anomalies.append(f"⚠ {cycle_dates[t]} {sh}班：無 leader 排班")
 
     # ── Post-solve 驗證：確認每日臨床人數（不含新人、不含行政班）剛好等於需求
