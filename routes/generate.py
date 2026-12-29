@@ -3682,6 +3682,7 @@ def generate_schedule(
     person_quality: dict = {}
     metric_switches = 0   # 總換班（保留供參考）
     metric_excess = 0     # 多餘換班 = 總換班 − 必要換班數（每人加總）
+    metric_direct = 0     # 沒休就換 = 前一天上班、隔天直接換另一種班(中間沒休);含上月最後一天→本期第一天
     metric_isolated = 0
     metric_max_dev = 0
     metric_blocks = 0     # 工作塊數 = 每人連續同班的段數加總（有工作日時 = sw + 1；越少越順）
@@ -3700,6 +3701,9 @@ def generate_schedule(
         _kinds = SHIFT_ALLOWED.get(_attr_of.get(uid, "輪班DEN"), list(_work_set))
         _ntypes = len([c for c in _kinds if c in _work_set])
         metric_excess += max(0, sw - max(0, _ntypes - 1))   # 扣掉必要換班數
+        _hist_last = (hist_raw_by_nurse.get(uid) or ["OFF"])[-1]
+        _hl = 'D' if _hist_last in _admin_set else (_hist_last if _hist_last in _work_set else 'X')
+        metric_direct += sum(1 for a2, b2 in zip([_hl] + _seq, _seq) if a2 != 'X' and b2 != 'X' and a2 != b2)
         # 孤立日:與 solver 一致。t=0 用上月最後一天判(hist OFF 才算孤立),t=n-1 不算
         _prev_tail_seq = hist_raw_by_nurse.get(uid, ["OFF"] * HISTORY_DAYS)
         _prev_tail_off = _prev_tail_seq[-1] in REST_CODES or _prev_tail_seq[-1] in LEAVE_ADJUST or _prev_tail_seq[-1] == "OFF"
@@ -3801,6 +3805,7 @@ def generate_schedule(
         "metrics": {
             "switches": metric_switches,
             "excess_switches": metric_excess,
+            "direct_switches": metric_direct,
             "isolated_days": metric_isolated,
             "max_ratio_dev": metric_max_dev,
             "blocks": metric_blocks,  # 工作塊數(全組加總):越少越順
