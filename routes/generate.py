@@ -2634,13 +2634,13 @@ def generate_schedule(
 
     def _build_solver(seed=None, workers=None):
         _s = cp_model.CpSolver()
-        # 各 profile 可各自設 solve 時間(如 balanced 因走 fallback 較久,default 120s 避免 Railway 300s 超時)
+        # 各 profile 可各自設 solve 時間;背景工作模式不受 300s 請求上限
         # 讀取優先序:profile 專屬 key > 通用 MAIN_SOLVE_SECONDS > profile-specific hardcoded default
         _prof_key = f"MAIN_SOLVE_SECONDS_{profile.upper()}"
-        # 各 profile 預設 120s(fallback 一次 = 240s + diag 45 = 285s 剛好 fit Railway 300s)
-        _prof_default = 120
+        # 各 profile 預設 240s(2026-12-29 A/B:240s + 多種子並跑在 1 核模擬下三版都直接排出、品質最佳)
+        _prof_default = 240
         _prof_secs = pen_float(_prof_key, _prof_default)
-        _s.parameters.max_time_in_seconds = _prof_secs if _prof_secs > 0 else pen_float("MAIN_SOLVE_SECONDS", 180)
+        _s.parameters.max_time_in_seconds = _prof_secs if _prof_secs > 0 else pen_float("MAIN_SOLVE_SECONDS", 240)
         _s.parameters.num_workers = workers if workers else pen("MAIN_SOLVE_WORKERS", 4)
         _s.parameters.repair_hint = True
         _s.parameters.linearization_level = 2
@@ -2733,7 +2733,7 @@ def generate_schedule(
     _multi_seed_info = None
     _second_seed = next((s for s in _pool if s != _first_seed), None)
     if multi_seed == 1 and _second_seed is not None:
-        # 兩個 seed 同時跑,CPU 對半(總時間不變,避開 Railway 300s 上限)
+        # 兩個 seed 同時跑,CPU 對半(總時間不變)
         # OR-Tools solve 會釋放 GIL,兩個 thread 真正平行
         from concurrent.futures import ThreadPoolExecutor
         _total_workers = pen("MAIN_SOLVE_WORKERS", 4)
