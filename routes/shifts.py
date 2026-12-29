@@ -86,15 +86,16 @@ def update_shift(
         supabase.table("shift_logs").insert({
             "nurse_uid": update.nurse_uid,
             "date": update.date,
-            "before_shift": before_shift,
+            "from_shift": before_shift,
+            "to_shift": update.shift,
             "shift": update.shift,
             "changed_by": uid,
             "operator_uid": uid,
             "operator_role": role,
             "action": "edit",
         }).execute()
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[SHIFT_LOG] 單格紀錄寫入失敗: {str(e)[:200]}", flush=True)
 
     return {"message": "班別更新成功"}
 
@@ -169,13 +170,14 @@ def batch_update_shifts(
     try:
         supabase.table("shift_logs").insert([{
             "nurse_uid": u.nurse_uid, "date": u.date,
-            "before_shift": old_shifts.get(f"{u.nurse_uid}_{u.date}"),
+            "from_shift": old_shifts.get(f"{u.nurse_uid}_{u.date}"),
+            "to_shift": u.shift,
             "shift": u.shift,
             "changed_by": uid, "operator_uid": uid,
             "operator_role": role, "action": "edit",
         } for u in updates]).execute()
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[SHIFT_LOG] 批次紀錄寫入失敗: {str(e)[:200]}", flush=True)
 
     total = len(to_insert) + len(to_update_set) + len(to_update_clear)
     return {"message": f"批次更新完成", "updated": total}

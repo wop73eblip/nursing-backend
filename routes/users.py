@@ -297,7 +297,7 @@ def terminate_user(
     行為:
     1. 更新 users.terminated_at
     2. 若有值:cascade delete shifts (date > terminated_at)、含已確認。每筆寫 shift_logs
-       action="terminate_cascade", before_shift=原班別, shift=None
+       action="terminate_cascade", from_shift=原班別, shift=None
     3. 若 None/空:直接清除 terminated_at(取消離職,無 cascade)
     """
     operator_uid = current_user.get("sub")
@@ -345,12 +345,13 @@ def terminate_user(
             raise HTTPException(status_code=500, detail=f"讀取 shifts 失敗: {str(e)[:200]}")
 
         if to_delete:
-            # 批次寫 shift_logs(失敗不致命,因可能缺 before_shift 欄位)
+            # 批次寫 shift_logs(失敗不致命;原班寫 from_shift,shift_logs 沒有 before_shift 欄位)
             try:
                 supabase.table("shift_logs").insert([{
                     "nurse_uid": uid,
                     "date": r["date"],
-                    "before_shift": r.get("shift"),
+                    "from_shift": r.get("shift"),
+                    "to_shift": None,
                     "shift": None,
                     "changed_by": operator_uid,
                     "operator_uid": operator_uid,
