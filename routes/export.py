@@ -123,10 +123,16 @@ def _build_matrix_excel(
     # 名單按 level 分組排序(Excel 匯出用,不動系統 sort_order):
     #   資深(leader+second) → 一般(member) → 新人 → 行政
     # 排序後下方「資深/總數」公式可以用連續列範圍 COUNTIF
+    # 升格日在週期第一天之後的資深(升格前不算資深)→ 另成 group 1,排在資深後面;
+    # 底部「資深」公式:group 0 用整段 COUNTIF,group 1 每人只在升格日(含)之後才加進去
+    _cyc0 = cycle_dates[0] if cycle_dates else ""
+    def _promo_from(nr):
+        _lf = (nr.get("level_effective_from") or "")[:10]
+        return _lf if (nr.get("level") in ("leader", "second") and _lf and _lf > _cyc0) else None
     def _group_key(nr):
         if nr.get("admin_staff"): return 4
         lv = nr.get("level")
-        if lv in ("leader", "second"): return 0
+        if lv in ("leader", "second"): return 1 if _promo_from(nr) else 0
         if nr.get("is_trainee"): return 3
         return 2
     nurse_rows = sorted(nurse_rows, key=_group_key)
@@ -153,6 +159,11 @@ def _build_matrix_excel(
 
     # 資深 uid 集合(仍用於某些檢查,如標黃判斷);third 層級已移除
     senior_uids = {nr["uid"] for nr in nurse_rows if nr.get("level") in ("leader", "second")}
+    # group 1(週期中才升格)每人所在列與升格日
+    _promo_rows: list[tuple[int, str]] = []
+    for _i_nr, _nr in enumerate(nurse_rows):
+        if _group_key(_nr) == 1:
+            _promo_rows.append((3 + _i_nr, _promo_from(_nr)))
 
     # Row1：日期（數字）、Row2：星期
     dow_zh = ["一", "二", "三", "四", "五", "六", "日"]
@@ -239,10 +250,15 @@ def _build_matrix_excel(
         label = ws.cell(row=ri, column=1, value=f"{sname} 資深")
         label.font = bold_font; label.alignment = center; label.border = thin; label.fill = fill_header
         for ci, d_str in enumerate(cycle_dates, C0):
+            _col = openpyxl.utils.get_column_letter(ci)
+            _terms = []
             if _senior_r:
-                _col = openpyxl.utils.get_column_letter(ci)
-                c = ws.cell(row=ri, column=ci,
-                            value=f'=COUNTIF({_col}{_senior_r[0]}:{_col}{_senior_r[1]},"{sname}")')
+                _terms.append(f'COUNTIF({_col}{_senior_r[0]}:{_col}{_senior_r[1]},"{sname}")')
+            for _pr, _pf in _promo_rows:
+                if d_str >= _pf:          # 升格日(含)之後才算資深
+                    _terms.append(f'COUNTIF({_col}{_pr},"{sname}")')
+            if _terms:
+                c = ws.cell(row=ri, column=ci, value="=" + "+".join(_terms))
             else:
                 c = ws.cell(row=ri, column=ci, value=0)
             c.alignment = center; c.border = thin; c.font = norm_font
@@ -252,7 +268,7 @@ def _build_matrix_excel(
     # ── 底部區塊③:D/E/N 總數(每日,公式;新人和行政不計入,所以範圍= group 0+2 連續列)
     _total_start = None
     _total_end = None
-    for _g in (0, 2):
+    for _g in (0, 1, 2):
         if _g in groups_range:
             if _total_start is None:
                 _total_start = groups_range[_g][0]
@@ -351,7 +367,7 @@ def export_preview(
     shift_defs = rules.get("shifts", {})
     rest_codes = {s["code"] for s in shift_defs.get("rest", []) if s.get("code")} or {"OFF", "半"}
 
-    users_res = supabase.table("users").select("uid, name, level, is_trainee, admin_staff").in_("role", ["nurse", "dual"]).order("sort_order").execute()
+    users_res = supabase.table("users").select("uid, name, level, is_trainee, admin_staff, level_effective_from").in_("role", ["nurse", "dual"]).order("sort_order").execute()
 
     shifts_res = supabase.table("shifts").select("nurse_uid, date, shift, confirmed") \
         .gte("date", start_str).lte("date", end_str).order("date").execute()
@@ -370,6 +386,7 @@ def export_preview(
     nurse_rows = [
         {
             "uid": u["uid"], "name": u["name"], "level": u.get("level"),
+            "level_effective_from": u.get("level_effective_from"),
             "is_trainee": u.get("is_trainee", False),
             "admin_staff": u.get("admin_staff", False),
             "shifts": shift_map.get(u["uid"], {}),
@@ -409,7 +426,7 @@ def export_schedule(
     # 人工填寫的格子 = 不在 last_generated_keys 裡的格子
     generated_keys = set(rules.get("last_generated_keys", []))
 
-    users_res = supabase.table("users").select("uid, name, level, is_trainee, admin_staff").in_("role", ["nurse", "dual"]).order("sort_order").execute()
+    users_res = supabase.table("users").select("uid, name, level, is_trainee, admin_staff, level_effective_from").in_("role", ["nurse", "dual"]).order("sort_order").execute()
 
     shifts_res = supabase.table("shifts").select("nurse_uid, date, shift, confirmed") \
         .gte("date", start_str).lte("date", end_str).order("date").execute()
@@ -433,6 +450,7 @@ def export_schedule(
     nurse_rows = [
         {
             "uid": u["uid"], "name": u["name"], "level": u.get("level"),
+            "level_effective_from": u.get("level_effective_from"),
             "is_trainee": u.get("is_trainee", False),
             "admin_staff": u.get("admin_staff", False),
             "shifts": shift_map.get(u["uid"], {}),
@@ -479,7 +497,7 @@ def export_temp(
     shift_defs = rules.get("shifts", {})
     rest_codes = {s["code"] for s in shift_defs.get("rest", []) if s.get("code")} or {"OFF", "半"}
 
-    users_res = supabase.table("users").select("uid, name, halftime, level, is_trainee, admin_staff").in_("role", ["nurse", "dual"]).order("sort_order").execute()
+    users_res = supabase.table("users").select("uid, name, halftime, level, is_trainee, admin_staff, level_effective_from").in_("role", ["nurse", "dual"]).order("sort_order").execute()
     uid_name   = {u["uid"]: u["name"] for u in (users_res.data or [])}
     uid_halftime = {u["uid"]: u.get("halftime", False) for u in (users_res.data or [])}
 
@@ -508,6 +526,7 @@ def export_temp(
     nurse_rows = [
         {
             "uid": u["uid"], "name": u["name"], "level": u.get("level"),
+            "level_effective_from": u.get("level_effective_from"),
             "is_trainee": u.get("is_trainee", False),
             "admin_staff": u.get("admin_staff", False),
             "shifts": shift_map.get(u["uid"], {}),
